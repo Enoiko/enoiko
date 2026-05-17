@@ -1,3 +1,4 @@
+---
 services:
   postgres:
     image: postgres:18.2-alpine3.23
@@ -5,18 +6,60 @@ services:
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: oxicloud
+      POSTGRES_DB: postgres          # default db (required)
+      POSTGRES_MULTIPLE_DATABASES: oxicloud,openfga
     ports:
       - "5432:5432"
     networks:
       - oxicloud
     volumes:
       - pg_data:/var/lib/postgresql/
+      - ./init-multiple-dbs.sh:/docker-entrypoint-initdb.d/init-multiple-dbs.sh
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
       interval: 5s
       timeout: 5s
       retries: 5
+
+  openfga_migrate:
+    image: openfga/openfga:latest
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    command: migrate
+    environment:
+      OPENFGA_DATASTORE_ENGINE: postgres
+      OPENFGA_DATASTORE_URI: postgres://postgres:postgres@postgres:5432/openfga
+    networks:
+      - oxicloud
+
+  openfga:
+    image: openfga/openfga:latest
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: on-failure
+    command: run
+    environment:
+      OPENFGA_DATASTORE_ENGINE: postgres
+      OPENFGA_DATASTORE_URI: postgres://postgres:postgres@postgres:5432/openfga
+      OPENFGA_PLAYGROUND_ENABLED: "true"
+    ports:
+      - "8080:8080"
+      - "8081:8081"
+      # playground
+      - "3000:3000"
+    volumes:
+      - openfga:/home/nonroot
+    networks:
+      - oxicloud
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/healthz || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
 
   oxicloud:
     image: diocrafts/oxicloud:latest
@@ -30,6 +73,8 @@ services:
       - oxicloud
     depends_on:
       postgres:
+        condition: service_healthy
+      openfga:
         condition: service_healthy
     env_file:
       - .env
@@ -49,3 +94,4 @@ networks:
 volumes:
   pg_data:
   storage_data:
+  openfga:
