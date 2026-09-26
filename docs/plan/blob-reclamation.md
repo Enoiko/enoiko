@@ -1,0 +1,274 @@
+# Plan — Blob reclamation: make deletion durable, retryable, and bounded
+
+**Status:** design captured 2026-09-27 from a sandbox investigation. Not
+implemented. Triggered by 29 `orphan_blob` findings and two
+`manifest_refcount_mismatch` findings on a live S3 + encryption + cache
+deployment, plus a deliberate network-outage test.
+
+Sibling of `derived-blobs.md` (which owns the *tiers* and what a blob IS)
+and `storage-multi-entry.md` (which owns *which* backend a blob lives on).
+This plan owns one question those two leave open: **what happens when
+bytes should stop existing.**
+
+## The defect, in one paragraph
+
+`DedupService::garbage_collect_with_grace` deletes the registry rows for
+reclaimable blobs in a single statement, and *then* unlinks the backing
+objects with a best-effort loop whose failure path is `tracing::warn!`
+(`dedup_service.rs:3601-3613`). The intent to delete is therefore recorded
+nowhere durable. When the unlink fails — routine on a remote backend — the
+row is already gone, so `dedup_gc` can never see those bytes again: it
+reclaims *from the database*. They become permanently orphaned, discoverable
+only by `backend_consistency` walking the bucket, and reclaimable by nothing.
+
+Observed directly: a `dedup_gc` run, forced and unforced, left all 29
+orphans untouched. `force` only sets `grace_secs = 0`, and grace was never
+the obstacle.
+
+## Why it shows up under collaborative editing first
+
+Not a collab bug. Collab is the workload that mints the most short-lived
+blobs: every debounced flush writes the document's *current* text as a new
+content hash, so typing `aaaaaa` → `# test` → `it works` produces a chain of
+versions, each superseded and dereferenced within seconds. Any delete path
+hits the same window; collab just arrives there a hundred times faster.
+
+Confirmed by reading the orphaned content out of `.blob-cache` — it was
+hand-typed markdown test content, not fixtures.
+
+## Settled decisions
+
+- **Durable intent, in a side table.** `storage.pending_blob_deletions`,
+  written in the *same statement* as the row delete. Not a state column on
+  `storage.blobs`.
+
+  The filesystem precedent is the argument: ext3/4's orphan inode list is a
+  separate on-disk structure, not a bit on the inode, because the intent is a
+  work item rather than a property of the object. It also sidesteps the
+  resurrection race entirely — `storage.blobs` is untouched, so a concurrent
+  re-upload of identical content behaves exactly as it does today (finds no
+  row, writes bytes + row afresh). A state column would put a marked row in
+  that path and demand a lease to keep a resurrection from racing an
+  in-flight unlink; get that wrong and the failure mode flips from
+  `orphan_blob` (`inconsistent`, wastes space) to
+  `blob_missing_from_backend` (`data_loss`). Strictly worse than the bug
+  being fixed.
+
+- **Deletion becomes a drainable backlog, not a step inside a sweep.**
+  Filesystems tried inline discard and moved to periodic batched `fstrim`
+  for the same reason: issuing unlinks on the critical path couples
+  foreground latency to backend behaviour. The network-outage test showed
+  exactly that — one sweep became a long retry storm.
+
+- **`backend_consistency` stays the fsck, and feeds the journal.** Its
+  repair arm ENQUEUES what it finds rather than deleting directly. One
+  deletion path, one set of retry and poison semantics, and the pre-existing
+  orphans become reclaimable by the same machinery. Today the bucket walk is
+  the *only* way to discover stranded bytes, which on S3 means paying for a
+  full LIST to answer a question the system should already know.
+
+- **Poisoning is mandatory, and this is where the filesystem analogy
+  breaks.** Freeing a block locally cannot really fail. An S3 delete can
+  fail *permanently* — credentials rotated, bucket gone, object under a
+  retention lock. Without parking after N attempts, one unlovable object
+  makes the drain retry forever and the backlog never converges.
+
+- **Bug fixes do not wait for the CDC unification.** Unifying on
+  manifests+chunks (§1 below) is the largest item and makes everything after
+  it simpler, but §2 and §3 are stopping active bleeding. Sequencing them
+  behind a migration would leave a known data-retention defect open for the
+  duration.
+
+## Work items
+
+### 1. Finish the CDC migration — one content model, not two
+
+`remove_reference` still branches: CDC manifest path, then "legacy
+whole-file blob path" (`dedup_service.rs:2499-2514`). Every deletion,
+refcount and consistency concern is therefore written twice, and the two
+refcount surfaces (`storage.blobs.ref_count` and
+`storage.chunk_manifests.ref_count`) can disagree — a divergence already
+tracked separately.
+
+Collapsing to manifests-with-chunks everywhere removes a class of dual-path
+bugs rather than fixing instances of it. Needs a migration job for existing
+installs (whole-file blob → single-chunk manifest), which is mechanical but
+must be resumable and must not change any content hash.
+
+**Prerequisite for nothing here, simplifier for everything.** Do it first if
+capacity allows; do not block §2/§3 on it.
+
+### 2. Durable deletion intent + a drain job
+
+**2a — Schema and atomic enqueue (one commit).** A migration that adds an
+unused table is a half-step; the enqueue lands with it, and at that point
+nothing is ever stranded again even before a drain exists.
+
+```sql
+CREATE TABLE storage.pending_blob_deletions (
+    hash            TEXT PRIMARY KEY,
+    entry_name      TEXT NOT NULL,
+    size_bytes      BIGINT NOT NULL DEFAULT 0,
+    requested_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    last_attempt_at TIMESTAMPTZ,
+    last_error      TEXT,
+    parked_at       TIMESTAMPTZ
+);
+```
+
+No FK to `storage.blobs` — the row being gone is the entire point.
+
+Column rationale, since a migration is the hardest thing to revise:
+
+| column | why it earns its place |
+|---|---|
+| `entry_name` | **The one that is easy to miss.** GC unlinks via the *active* backend. If a storage cutover happens between enqueue and drain, a queued hash names an object on the OLD entry; draining against the active one either fails or deletes from the wrong bucket. Cheap to record now, unfixable later. |
+| `attempts`, `last_attempt_at` | per-item backoff, and the input to parking |
+| `last_error` | without it a parked entry is a mystery at 3am |
+| `parked_at` | the permanent-failure case above |
+| `size_bytes` | lets the backlog report *reclaimable bytes*; the sweep already holds it |
+| `requested_at` | drain ordering, and oldest-age is the health signal |
+
+The enqueue folds into the existing delete, so atomicity costs nothing:
+
+```sql
+WITH reaped AS (
+  DELETE FROM storage.blobs WHERE ctid = ANY(…) RETURNING hash, size_bytes
+)
+INSERT INTO storage.pending_blob_deletions (hash, size_bytes, entry_name)
+SELECT hash, size_bytes, $3 FROM reaped
+ON CONFLICT (hash) DO UPDATE SET requested_at = now(), attempts = 0;
+```
+
+The existing best-effort unlink then stays exactly as written — it simply
+deletes the queue row on success instead of shrugging on failure.
+
+**2b — The drain job.** Scheduled, budget-bounded per tick, per-item
+exponential backoff keyed on `attempts`, parking past a limit. Idempotent
+and incremental, which is what makes it *safe to schedule* — unlike a full
+sweep. Deleting an object that is already absent is success, not an error.
+
+This also closes a gap found on the way: `dedup_gc` is registered
+`None, // on-demand` and nothing schedules it, so on any deployment where
+nobody clicks it, reclaimable bytes accumulate forever. On S3 that is
+unbounded billable storage.
+
+**2c — Make the backlog visible.** Depth, oldest `requested_at`, parked
+count and total `size_bytes` in the job's `extra_stats`; a growing or ageing
+backlog becomes a finding in its own right. Without this we would have
+swapped invisible orphaned bytes for an invisible backlog — recoverable,
+but no more observable than before.
+
+**2d — `backend_consistency` repair arm** that enqueues discovered orphans
+(see Settled decisions). This is the only route by which the 29 existing
+ones become reclaimable.
+
+### 3. Backoff that actually backs off
+
+`RetryBlobBackend` is correct within its own scope: `max_retries: 3`,
+100 → 200 → 400 ms. The problem is that this budget is **per call**, and
+nothing above it decays. When the three are exhausted the collab debouncer
+logs `will retry on next tick` and the next tick starts a fresh budget from
+100 ms — so a sustained outage has a dirty document retrying forever at tick
+cadence, three DNS lookups a time, which reads as *accelerating* rather than
+backing off.
+
+It self-heals and loses nothing, so severity is low; the fix belongs on the
+collab flush tick (per-document backoff after consecutive transient
+failures), not in the decorator.
+
+### 4. The same-content refcount leak
+
+`file_blob_write_repository.rs:253`:
+
+```rust
+// Decrement old blob ref (only if hash changed, best-effort)
+if old_hash != new_hash
+```
+
+The caller has already taken a reference — `write_content` calls
+`store_from_stream` (+1) and then swaps. When content is unchanged,
+`old_hash == new_hash`, the release is skipped, and the +1 stands. **Every
+same-content rewrite leaks exactly one reference**, which is the observed
+`stored: 2, actual: 1, delta: -1`.
+
+Collab reaches it whenever a session re-flushes unchanged text: the
+`last_flushed_content_hash` short-circuit is in-memory per session, so any
+teardown — restart, idle-GC reap, eviction, reconnect — loses it and the next
+flush rewrites identical bytes.
+
+Belongs in this plan because it is the *same subsystem pointed the other
+way*: leaked references mean a blob never reaches zero, so it is never
+queued for deletion at all. Fixing reclamation while references leak
+upward just moves where the space is wasted.
+
+Guard carefully — this is refcount code, and an over-correction reaps live
+content. Data loss beats wasted space as a severity.
+
+### 5. Boot: distinguish "unreachable" from "misconfigured"
+
+A transient backend error at startup panics after a **700 ms** total budget
+(3 retries × 100/200/400 ms), via `main.rs:687`. The error kind is
+`TransientBackend` — the code knows it is transient — and the panic text
+advises checking that "the storage volume is writable by the oxicloud user
+(UID 1001)", which for a DNS failure sends the operator to entirely the
+wrong place.
+
+Fail-fast on unreachable storage is defensible and matches the house
+preference for a loud boot failure over a silent degraded start. The
+objection is narrower: 700 ms cannot distinguish a misconfigured bucket from
+a network that is not up yet, and the latter is the case that actually
+happens (service ordering at boot). A bounded boot retry — 30–60 s, logging
+each attempt — keeps fail-fast for genuine misconfiguration, which surfaces
+as a non-transient error and should still panic at once.
+
+### 6. Cache retains plaintext of deleted content
+
+`CachedBlobBackend::delete_blob` invalidates the index and removes the
+cached file — but *after* `self.inner.delete_blob(&hash).await?`. The `?`
+means a failed backend delete propagates before the cache cleanup runs, so
+the cached copy survives.
+
+This is how the orphaned content in this investigation was read at all: the
+plaintext was still sitting in `.blob-cache` days after its row was deleted.
+
+Two consequences. Space, bounded by the LRU budget — minor. And **deleted
+content remaining readable in plaintext on local disk**, which for a product
+whose stated direction is end-to-end encryption is the more interesting one:
+the cache sits *outside* the encryption wrapper
+(`di.rs:416` wraps with encryption, `di.rs:437` wraps that with the cache),
+so S3 holds ciphertext while the cache holds cleartext.
+
+Cleanup should not be conditional on the remote delete succeeding.
+
+## Verification
+
+1. **Concurrency first, before any GC change.** Reap-then-reupload;
+   reupload-during-unlink; unlink-fails-then-retries; park-after-N. These
+   decide whether the design is safe, and they are cheap against the
+   side-table variant precisely because `storage.blobs` is untouched.
+2. **The failure that started this**: enqueue, make the backend fail the
+   unlink, assert the queue row survives with `attempts` incremented, then
+   let the backend succeed and assert both object and queue row are gone.
+   This is the case the current code cannot pass.
+3. **No new orphans on upload failure.** Already true today — the outage
+   test produced zero new orphans, because durability-before-visibility
+   means a failed upload writes no row. Pin it so it stays true.
+4. `backend_consistency` before/after a drain: the count must fall to zero
+   for enqueued hashes, and the repair arm must enqueue rather than delete.
+5. Refcount: a same-content rewrite must leave `ref_count` unchanged, and
+   `manifests_consistency` must report no mismatch after N repeats.
+6. `just check`, `just test`, `just test-integration`, `just api-test`.
+
+## Not in scope
+
+- **Soft-undelete of blob content.** A queue with a delay window could
+  double as one, and it is tempting. It is a product decision with its own
+  UX, and trash already covers user-level undelete; conflating them would
+  make the retention window a side effect of a reclamation knob.
+- **Reworking the grace window.** Once intent is durable the grace window's
+  original job — making the reupload race "vanishingly narrow" — is mostly
+  done by construction, so it could probably shrink. Left alone until the
+  queue is proven; changing two race-mitigations at once is how a race gets
+  reintroduced.
