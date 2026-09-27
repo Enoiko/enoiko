@@ -390,13 +390,32 @@ WITH reaped AS (
 )
 INSERT INTO storage.pending_actions (hash, action, object, size_bytes, entry_name)
 SELECT hash, 'deletion', 'blob', size, $3 FROM reaped
-ON CONFLICT (hash, action) DO UPDATE
-   SET requested_at = now(), attempts = 0, last_error = NULL, parked_at = NULL;
+ON CONFLICT (hash, action) DO NOTHING;
 ```
 
-The upsert resets the attempt bookkeeping deliberately: a fresh deletion
-request is not a continuation of a previously failed one, and a hash that was
-parked, re-uploaded and dereferenced again deserves a clean slate.
+**On conflict, keep the existing row — `DO NOTHING`, not a reset.** The
+intent is idempotent ("H is at refcount 0, unlink it"), so a second enqueue
+carries no information the row does not already hold, while resetting
+`attempts` / `last_error` / `parked_at` actively destroys state that matters:
+
+* It **defeats the backoff, by resetting it** — and does so precisely under
+  churn, which is when backoff is needed. A hash re-reaped repeatedly would have
+  its attempt count zeroed each time and retry at full rate forever. That is the
+  same shape as the §3 defect (retries accelerating instead of backing off)
+  reintroduced inside the new table.
+* It **silently un-parks**, which is the house rule inverted: parked means a
+  human decided nothing more should be attempted automatically, and clearing it
+  as a side effect of unrelated churn is exactly the silent auto-repair this
+  repo avoids elsewhere. Un-parking belongs in an explicit operator action.
+* It **nulls `last_error`**, the column whose whole justification is that
+  "without it a parked entry is a mystery at 3am".
+
+And the clean-slate case that seemed to justify the reset — *a hash parked, then
+re-uploaded, then dereferenced again* — **already gets a clean slate without it.**
+A re-upload cancels by *deleting* the row (§2f), so the later re-reap inserts a
+genuinely new row with `attempts = 0` by construction. The only path that should
+clear the bookkeeping is the only path that already does. Nothing else has any
+business clearing it.
 
 **`entry_name` is nullable — decided.** The plan originally specified
 `NOT NULL`, which cannot be implemented as written: `DedupService` holds a
@@ -656,17 +675,27 @@ write (idempotent-skip PUT). Hence a lock.
 The cost is small enough not to argue about: one row, held for the duration of
 one backend DELETE, contended only by an upload that needs that exact hash. If
 transactions spanning network I/O ever become a problem, the replacement is a
-**lease** — claim the row with an expiry, release it after the unlink, and have
-chunk settle treat backend bytes as untrustworthy while a live claim exists
-(rewriting with the replace variant). Same guarantee, no transaction held
-across I/O, more moving parts. Start with `FOR UPDATE`.
+**lease** — claim the row with an expiry and release it after the unlink. Chunk
+settle's trust rule is unchanged and needs no knowledge of claims, since it keys
+on the absence of a live `storage.blobs` row rather than on the queue (§2f); the
+lease only has to make the uploader *wait out* a live claim instead of blocking
+on a row lock. Same guarantee, no transaction held across I/O, more moving parts
+and an expiry to tune. Start with `FOR UPDATE`.
 
-**On squashing:** with `hash` as the primary key there is at most one row per
-object, so duplicates cannot accumulate and squashing is already implicit in
-the upsert. Keep the idea in mind only if the key ever widens (say to
-`(hash, action)`), where two pending actions on one object would need
-collapsing — and where the collapse rule stops being obvious, since "delete"
-and some future "rewrite" do not commute.
+**On squashing: it happens on write, and is never a step the drain performs.**
+`PRIMARY KEY (hash, action)` admits one row per object per action, so a repeat
+enqueue is `DO NOTHING` against a row that already states the intent, and the
+two tiers releasing one hash collapse into a single unlink. The complementary
+half is that a re-upload does not insert a competing row either — it *deletes*
+the deletion (§2f). So the table holds only the current intent per
+`(hash, action)` at all times, maintained by whoever writes: the reaper inserts,
+the uploader deletes, nobody reconciles. That is the same property as the dirty
+sets it is modelled on, and it is what makes the drain order-free.
+
+Cross-action squash is the one case this does not cover, because two rows for one
+object neither collapse nor serialise on their own — see §2b, where the
+per-object lock has to handle it, and where the collapse rule stops being obvious
+since "delete" and some future "rewrite" do not commute.
 
 This also closes a gap found on the way: `dedup_gc` is registered
 `None, // on-demand` and nothing schedules it, so on any deployment where
@@ -727,6 +756,63 @@ Worth noting the dead write-behind path is itself a hazard: it is implemented
 in the repository, the port, the stubs and a test, with no production caller
 and nothing in `di.rs`. Anyone wiring it up later would silently adopt the
 `data_loss` ordering. Either delete it or document why it is parked.
+
+#### A sustained backend outage on the creation side — verified, and why it stays unqueued
+
+The deletion queue raises the obvious symmetry question: if a failed unlink
+earns a durable retry, why not a failed write? Traced through the code, the
+answer is that creation is already correct and **must not** be queued.
+
+What happens today, from outside in:
+
+* `TimeoutBlobBackend` (`di.rs:362`) bounds the hang, and `RetryBlobBackend`
+  (`di.rs:387`) retries — 3 attempts, 100 ms doubling to a 10 s cap — gated on
+  `DomainError::is_transient()` (`Timeout | TransientBackend`, `errors.rs:205`).
+  A blip is absorbed invisibly.
+* The cache cannot mask a failure: it is strictly write-through and **rolls its
+  own entry back** when the inner put fails — *"Never serve a blob the backend
+  rejected"* (`cached_blob_backend.rs:192-206`). Nothing local ever claims a
+  durability it does not have.
+* Past the retries, the error propagates and **the upload fails.** The user is
+  told, synchronously.
+* A multi-chunk CDC upload that dies partway does not strand invisible bytes:
+  `IngestGuard` (`dedup_service.rs:219`) releases the chunk pins it took and
+  registers the chunks it did write as `storage.blobs` rows at `ref_count = 0`
+  with `orphaned_at = now()`, precisely *"so the existing GC sweep can reclaim
+  the bytes — a backend file with no PG row would be invisible to it"*
+  (`:287-292`). `disarm()` on success, `rollback()` for handled errors, and a
+  spawned rollback from `Drop` for the rest.
+
+**Why a creation queue would be a mistake, not a symmetry.** Two reasons, and
+the second is decisive:
+
+* **Deletion has no one left to report to.** By the time the unlink fails the
+  user's delete has already returned success and the file is out of their view —
+  there is no request left to fail, so an unretried failure is simply *lost*.
+  Creation still has someone on the wire, and a 5xx puts the retry where it
+  belongs. **The client is a better retry authority than any server queue,
+  because it still holds the payload.**
+* **A deletion intent is 32 bytes; a creation intent is the file.** Queueing a
+  write means durably holding the payload until the backend returns — and the
+  only durable store for payload is the backend that is down. That requires a
+  local spill area, which is a write-behind cache: the parked
+  `register_file_deferred` path above, acknowledging a write that is durable
+  nowhere it claims. Trading `inconsistent` for `data_loss` again.
+
+**The asymmetry that actually explains the 29 orphans.** Both paths leak bytes
+on failure; they differ in *discoverability*, and that difference is the bug:
+
+| | ends with | found by |
+|---|---|---|
+| creation failure | a PG row at `ref_count = 0` | `dedup_gc` — DB-driven, runs today |
+| deletion failure | **no PG row at all** | only `backend_consistency`, a bucket walk with no schedule |
+
+Creation deliberately makes its residue *visible* so the existing reclaimer
+finds it. Deletion deletes the row first, so its residue is invisible to the
+very job whose purpose is reclaiming — which is why 29 accumulated in silence
+while creation-side residue would have been swept. **The queue is how the
+deletion path gets the property the creation path already has.** That framing
+is the cleanest statement of what §2 is for.
 
 **2f — The resurrection race, and why a lock is required.**
 
@@ -790,10 +876,10 @@ see §2b on keeping that true if actions multiply.
   `storage.blobs` row and no manifest reference exists, unlink, then delete
   the queue row — all inside that transaction.
 
-That gives a clean outcome either way. Uploader first: the queue row is gone
-before the drain can claim it, so the bytes survive. Drain first: it holds the
-row lock, the uploader blocks until the unlink has completed and the queue row
-is gone.
+Uploader first: the queue row is gone before the drain can claim it, so the
+bytes survive. Drain first: it holds the row lock, and the uploader blocks until
+the unlink has completed and the queue row is gone — **which is not yet a clean
+outcome, and the next two paragraphs are why.**
 
 **`SKIP LOCKED` belongs on the drain's side only — never the uploader's.** The
 two directions want opposite behaviour on contention, and the reason is
@@ -805,19 +891,73 @@ unlinking it, which is the data-loss outcome this whole section exists to
 prevent. So: drain pops with `FOR UPDATE SKIP LOCKED`, chunk settle takes plain
 `FOR UPDATE` and waits. The wait is bounded by one unlink.
 
-**The remaining edge, which the implementation must handle.** The uploader's
-PUT happens *before* its transaction (durability first). If the drain unlinks
-between that PUT and the uploader taking the lock, the uploader's row would
-point at bytes that no longer exist. So: when chunk settle finds a
-`pending_actions` row for a hash, it must treat the backend copy as
-untrustworthy and re-write it with the **replace** variant rather than the
-idempotent-skip one. The cost is paid only on this rare path.
+**Two defects the lock alone does not fix**, both in the drain-first ordering.
+Walk it concretely — chunk H hits refcount 0, the reaper deletes its
+`storage.blobs` row and enqueues `(H,'deletion')` atomically, and before the
+drain runs a user re-imports a file that chunks to include H:
 
-Holding a transaction across a backend call is not pretty, and the alternative
-is a lease (claim with expiry) so the lock is not held during network I/O. The
-set is tiny and the drain is not latency-critical, so `FOR UPDATE` is the
-simpler correct starting point; a lease is the optimisation if drain
-transactions ever show up as a problem.
+1. **The `_replace` trigger is wrong.** The rule "when chunk settle finds a
+   `pending_actions` row, distrust the backend copy" never fires in the case that
+   needs it: if the drain won the lock it has already *deleted* that row, so the
+   uploader wakes to find nothing and takes the ordinary idempotent-skip path
+   against bytes that were just unlinked. Its row then points at nothing —
+   `blob_missing_from_backend`, data_loss. Finding no row is exactly as
+   dangerous as finding one.
+2. **The PUT is on the wrong side of the lock.** Durability-first puts the write
+   *before* the transaction, so a drain holding the lock can unlink *after* the
+   uploader's write — destroying even a `_replace`. And by then the uploader may
+   no longer hold the bytes to retry with, since idempotent-skip means it never
+   kept a copy of what it did not write.
+
+**The root cause is that the trust decision is keyed on the wrong authority.**
+`put_blob_from_bytes` skips when *the backend object exists* — but "backend
+object present with no PG row" is precisely the orphan / pending-deletion state.
+The authority must be the **PG row**, and one invariant makes that sound: the
+reaper deletes the `storage.blobs` row and inserts the queue row in a single
+statement, so *a live blob row and a pending deletion for the same hash are
+mutually exclusive.* Therefore:
+
+* **Live PG row (or manifest reference) for H** → refcount > 0, so no deletion
+  can be pending or become pending while the reference is held → skip the write
+  and take a reference. Unchanged common path, and it needs no queue lookup and
+  no backend exists-probe.
+* **No live row** → the backend copy is untrustworthy *whether or not a queue row
+  is visible*, and the write must happen inside the critical section:
+
+```text
+BEGIN;
+  SELECT … FROM storage.pending_actions
+    WHERE hash = $1 AND action = 'deletion' FOR UPDATE;   -- waits out a drain
+  PUT H  (replace variant, unconditional)                 -- inside the section
+  DELETE FROM storage.pending_actions
+    WHERE hash = $1 AND action = 'deletion';              -- no-op if absent
+  INSERT INTO storage.blobs …;
+COMMIT;
+```
+
+That closes every interleaving. **Uploader acquires first**: it holds the row, the
+drain's `SKIP LOCKED` passes H over, the write lands, the cancel commits, and a
+later drain finds nothing to do. **Drain acquires first**: it re-verifies (no blob
+row — the uploader has not committed), unlinks, deletes the row, commits; the
+uploader then proceeds down the no-live-row branch and rewrites the bytes
+unconditionally, and no drain can be racing it because no queue row remains to
+pop. **No contention**: genuinely new content, which had to be written anyway.
+
+Note what this fixes beyond the race: re-uploading content that is orphaned on
+the backend now *self-heals* it, instead of skipping the write and adopting bytes
+of unverified provenance.
+
+The cost is a real PUT on the no-live-row path instead of an exists-probe and
+skip — which is close to free, because that path is either new content (writing
+regardless) or an orphan (where writing is the correct action, not waste). It
+may even be cheaper, since the PG row answers the question that probe was asking.
+
+Holding a transaction across a backend call is not pretty, and it is now
+unavoidable on the contested path rather than merely convenient — that is the
+price of the uploader needing its bytes durable and un-unlinkable at the same
+instant. A **lease** (claim with expiry) is the escape if these transactions
+become a problem: same guarantee, no transaction spanning network I/O, more
+moving parts. `FOR UPDATE` is the simpler correct starting point.
 
 This is the `reupload-during-unlink` case in Verification, and it is the one
 test that must exist before the migration ships.
