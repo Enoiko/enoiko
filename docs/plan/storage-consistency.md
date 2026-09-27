@@ -97,15 +97,16 @@ lasts". Every item below serves that sentence.
 
   The filesystem precedent is the argument: ext3/4's orphan inode list is a
   separate on-disk structure, not a bit on the inode, because the intent is a
-  work item rather than a property of the object. It also sidesteps the
-  resurrection race entirely — `storage.blobs` is untouched, so a concurrent
-  re-upload of identical content behaves exactly as it does today (finds no
-  row, writes bytes + row afresh). A state column would put a marked row in
-  that path and demand a lease to keep a resurrection from racing an
-  in-flight unlink; get that wrong and the failure mode flips from
-  `orphan_blob` (`inconsistent`, wastes space) to
-  `blob_missing_from_backend` (`data_loss`). Strictly worse than the bug
-  being fixed.
+  work item rather than a property of the object.
+
+  It does **not** avoid the resurrection race — an earlier draft of this plan
+  claimed it did, and that was wrong. Both designs need the same
+  serialisation; see §2f, which owns the race and its resolution. The side
+  table wins on a narrower point: a marked row is still a row, so a state
+  column would force every existing `NOT EXISTS` guard and consistency
+  predicate to distinguish "live" from "marked", while the side table leaves
+  all existing paths behaving exactly as today and confines the new logic to
+  the drain and chunk settle.
 
 - **Deletion becomes a drainable backlog, not a step inside a sweep.**
   Filesystems tried inline discard and moved to periodic batched `fstrim`
@@ -407,6 +408,86 @@ Worth noting the dead write-behind path is itself a hazard: it is implemented
 in the repository, the port, the stubs and a test, with no production caller
 and nothing in `di.rs`. Anyone wiring it up later would silently adopt the
 `data_loss` ordering. Either delete it or document why it is parked.
+
+**2f — The resurrection race, and why a lock is required.**
+
+This is the correctness heart of the design, and the queue makes it **more**
+dangerous than the status quo rather than less. It must be settled before any
+code lands.
+
+The scenario: chunk `H` is reaped — `storage.blobs` row deleted, bytes still
+on the backend, `pending_actions` row created. Before the drain runs, a user
+uploads a file (new or identical) that chunks to include `H`.
+
+What the uploader does today (`dedup_service.rs:289-307`): durability first,
+then `INSERT … ON CONFLICT (hash) DO NOTHING` at `ref_count = 0`. The comment
+there already names our failure mode — "a backend file with no PG row would
+be invisible to it". So the uploader creates a fresh row for `H`, the manifest
+pins it, and the file is live.
+
+**And `pending_actions` still holds a row for `H`.** The drain then deletes
+the bytes out from under a live file: row present, bytes absent —
+`blob_missing_from_backend`, severity `data_loss`. Exactly the outcome this
+plan exists to avoid, arrived at from the opposite direction.
+
+Two details make it sharper than it first looks:
+
+* **The window widens enormously.** Today the unlink follows the row delete
+  within the same sweep, seconds later, and `GC_ORPHAN_GRACE_SECS` covers it
+  — its comment says so: it keeps "a concurrent uploader that is about to pin
+  a just-orphaned chunk from racing the row-delete → file-unlink gap". A queue
+  deliberately defers the unlink, possibly for hours. Grace stops being a
+  sufficient mitigation the moment the unlink is asynchronous.
+* **The uploader cannot repair it.** `put_blob_from_bytes` is
+  idempotent-skip (`O_CREAT|O_EXCL` on Local — see the warning in
+  `backend_rotate_service.rs:410`), so an uploader that finds the bytes
+  already present writes nothing. It is *relying* on bytes the drain is about
+  to remove, and holds no copy afterwards.
+
+**Correction to an earlier claim in this plan.** I argued the side table
+"avoids the resurrection race entirely" because `storage.blobs` is untouched.
+That is wrong: it *relocates* the race rather than removing it. With a state
+column the uploader would at least SEE the marked row and could clear the mark
+and take a reference in one atomic `UPDATE`; with a side table it must
+remember to look in a second place. Both designs need the same serialisation.
+
+The side table is still preferred, but for a narrower reason than stated: a
+marked row is still a row, so every existing `NOT EXISTS` guard and
+consistency predicate would have to learn to distinguish "live" from "marked",
+whereas the side table leaves all existing paths behaving exactly as today and
+confines the new logic to two places — the drain and chunk settle.
+
+**Resolution: serialise on the `pending_actions` row itself.** It is the
+natural mutex, being the one key both parties care about.
+
+* **Chunk settle**, in the same transaction as the row insert:
+  `SELECT … FOR UPDATE` the queue row, then `DELETE FROM pending_actions
+  WHERE hash = $1` — cancelling the deletion.
+* **Drain**, per item: `SELECT … FOR UPDATE` the queue row, re-verify no
+  `storage.blobs` row and no manifest reference exists, unlink, then delete
+  the queue row — all inside that transaction.
+
+That gives a clean outcome either way. Uploader first: the queue row is gone
+before the drain can claim it, so the bytes survive. Drain first: it holds the
+row lock, the uploader blocks until the unlink has completed and the queue row
+is gone.
+
+**The remaining edge, which the implementation must handle.** The uploader's
+PUT happens *before* its transaction (durability first). If the drain unlinks
+between that PUT and the uploader taking the lock, the uploader's row would
+point at bytes that no longer exist. So: when chunk settle finds a
+`pending_actions` row for a hash, it must treat the backend copy as
+untrustworthy and re-write it with the **replace** variant rather than the
+idempotent-skip one. The cost is paid only on this rare path.
+
+Holding a transaction across a backend call is not pretty, and the alternative
+is a lease (claim with expiry) so the lock is not held during network I/O. The
+set is tiny and the drain is not latency-critical, so `FOR UPDATE` is the
+simpler correct starting point; a lease is the optimisation if drain
+transactions ever show up as a problem.
+
+This is the `reupload-during-unlink` case in Verification, and it is the one
+test that must exist before the migration ships.
 
 ### 3. Backoff that actually backs off
 
