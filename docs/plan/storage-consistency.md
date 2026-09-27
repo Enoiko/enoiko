@@ -315,6 +315,62 @@ deletion against a **live synchronous upload**, not two queued rows; creation
 is not and should not become a queued action (durability-first, then the row —
 see §2e). The key shape neither causes nor prevents it.
 
+#### The ordering invariant: this is a dirty set, not a log
+
+`delete H` then `create H` and `create H` then `delete H` have opposite correct
+end states, so it is worth being explicit about why the queue needs no ordering
+to get both right — and about what would break that.
+
+**The queue holds hints, not state transitions.** A row does not mean "delete
+these bytes"; it means *"H was last observed at refcount 0 — go check, and if it
+still is, unlink."* The authority on whether H should exist is never the queue,
+it is `storage.blobs` / `storage.chunk_manifests`. Three consequences:
+
+* **Order cannot matter, because nothing is being replayed.** The drain re-reads
+  the truth under the lock (the mandatory re-verify, §2b), so whatever sequence
+  of events actually occurred, it acts on the *current* refcount. `create` then
+  `delete` leaves refcount 0 and the unlink proceeds; `delete` then `create`
+  leaves a live reference and the row is discarded. Same queue state, opposite
+  outcomes, both correct — and derived from the DB, not from row order.
+* **A falsified hint is discarded, not deferred.** This is why §2f cancels the
+  row rather than sequencing behind it: once a reference exists, the intent is
+  not "not yet", it is *wrong*, and executing it later in any order would delete
+  live bytes.
+* **Content-addressing is what buys this.** H's bytes are a pure function of H,
+  so `create H` and `delete H` are not writes of competing values — they are
+  refcount transitions on one immutable identity. There is no lost-update
+  question, hence no ordering question. A mutable store would not have this
+  luxury.
+
+So the table is a **dirty set** — the same shape as `storage.search_index_dirty`
+and `storage.tree_etag_dirty`, which converge rather than replay — and not a
+write-ahead log.
+
+One caveat, so the claim is not overstated: `entry_name` is the single field that
+is *not* re-derivable at drain time, since nothing records which backend a hash
+was reaped from. That is precisely why it is nullable and why the cutover
+procedure drains the queue first (see its column note) — the field is a
+best-effort breadcrumb for an operator, not an instruction the drain depends on.
+It is a small, known exception to "everything is re-verified", and the reason the
+cutover step is an operational requirement rather than a nicety. That is also why `requested_at` is load-bearing for *fairness*
+only (oldest first, so nothing starves; a cursor bound, which §2b establishes
+carries no correctness) and must never be promoted to an ordering key:
+PostgreSQL's `now()` is transaction-start time, so it is neither commit order
+nor causal order, and a row can surface *behind* a point the drain has already
+passed. `clock_timestamp()` does not fix it, and the repo already carries an open
+defect on app-clock vs DB-clock skew in job timestamps.
+
+**The admission test for any future action**, which is the real reason to write
+this down: *can it be re-verified against DB truth at drain time?* If yes it is
+a hint, it is order-free, and it fits this table as-is. If no — a `rewrite`,
+`reencrypt`, or `move to entry X` describes work that is not implied by any
+current row, so it is a log entry, and then order becomes load-bearing and this
+design is **insufficient**: it would need a monotonic sequence (not a
+timestamp), per-object total ordering, commit-order gap handling, and defined
+squash semantics for non-commuting pairs. That is a design, not a column. The
+`CHECK (action IN ('deletion'))` constraint exists to force whoever wants that
+to notice they are signing up for it.
+
 Column rationale, since a migration is the hardest thing to revise:
 
 | column | why it earns its place |
@@ -418,12 +474,17 @@ still there next run, under a fresh and larger boundary. The worst case for a
 mis-ordered row is a delayed reclaim, never a permanent skip. Contrast a
 keyset cursor over an append-only table, where passing a row means losing it.
 
-**Squashing happens at enqueue, by the key, not at drain.** With
+**Squashing within an action happens at enqueue, by the key.** With
 `PRIMARY KEY (hash, action)` there is at most one row per object per action, so
 two tiers releasing the same hash collapse into one row on insert and one
-unlink settles both. There is nothing for the run to squash at launch — it is
-structural rather than a step. It stops being free only if the key later
-widens, where "delete" and a hypothetical "rewrite" do not commute.
+unlink settles both — structural, not a step the run performs.
+
+**Squashing across actions is a different problem, and the key does not solve
+it.** Two rows for one object (`(H, 'deletion')` and a future `(H, 'rewrite')`)
+are separate rows, so nothing collapses them and nothing serialises them either
+— see the per-object locking note below, which is where that has to be handled.
+It costs nothing today because there is one action; it is not merely an
+optimisation the day there are two.
 
 **A stop is a re-plan opportunity, and that is where the optimisations live.**
 A run that pauses, is cancelled, or is killed resumes by taking a *fresh*
@@ -517,9 +578,9 @@ and it needs a guard: re-arm only when the previous run actually settled rows.
 Re-arming on a run that achieved nothing would spin against a queue whose
 entries all fail and have not yet parked.
 
-**Locking is per item, NOT per run.** The cursor is for scheduling and
-termination; the lock is for correctness, and they belong at different
-granularities:
+**Locking is per OBJECT, not per run — and "per object" is the load-bearing
+word, not "per row".** The cursor is for scheduling and termination; the lock
+is for correctness, and they belong at different granularities:
 
 * A run-wide lock — taking every row below the cursor `FOR UPDATE` for the duration
   — would block chunk settle's cancel (§2f) for the whole run. With a slow
@@ -527,10 +588,46 @@ granularities:
   reintroducing exactly the foreground-latency coupling that moving unlinks
   off the critical path was meant to remove.
 * So: pop under the cursor without a run-wide lock, then **one short
-  transaction per item** (or per batch window, above) —
-  `SELECT … FOR UPDATE` that single row, re-verify, unlink, delete the row,
-  commit. An uploader then contends only on the specific hash it needs, and
-  only for one unlink's duration.
+  transaction per object** (or per batch window, above) —
+  `SELECT … FOR UPDATE` its row, re-verify, unlink, delete the row, commit. An
+  uploader then contends only on the specific hash it needs, and only for one
+  unlink's duration.
+
+**The unit of exclusion is the object, and today the row lock is one only by
+coincidence.** With a single action type there is at most one row per hash, so
+locking `(H, 'deletion')` *is* locking H. That equality breaks the moment a
+second action exists: PostgreSQL row locks are per row, so a worker holding
+`(H, 'deletion')` does **not** block another from popping `(H, 'rewrite')` —
+`SKIP LOCKED` skips the locked *row*, not the hash. Two workers would then act
+on the same backend object concurrently, in an order neither chose. That is a
+data-loss shape, not a performance wrinkle.
+
+So the invariant to state now, while it is free, is: **a hash is processed by at
+most one worker at a time, whatever number of rows it has.** Today's per-row
+lock satisfies it. Whoever adds action #2 must keep it satisfied, by one of:
+
+* **A per-hash advisory lock** — `pg_try_advisory_xact_lock(hashtext(hash))`,
+  taken before the row work. This is the right tool for mutual exclusion on an
+  entity whose row count may vary, the `try_` form gives `SKIP LOCKED`'s
+  move-along-on-contention behaviour, and it releases at commit with no
+  bookkeeping. Cost: `hashtext` is 32-bit, so unrelated hashes can collide into
+  false contention — harmless, since the loser only defers to a later run, but
+  worth knowing when a metric shows unexplained skips.
+* **Popping by hash rather than by row** — take every action for one hash in a
+  single transaction and apply them in a deterministic order. This is the
+  version that also settles *what* the combination means rather than only who
+  goes first, which is the harder half: "delete" and "rewrite" against one
+  object do not commute, so their relative order is a semantic decision, not a
+  scheduling one. Note `WHERE hash = $1 FOR UPDATE SKIP LOCKED` does not by
+  itself achieve this — it would silently return the subset not locked, handing
+  a worker a partial view of the object's pending work, which is worse than
+  blocking.
+
+This is also the point where cross-action **squash** stops being a no-op and
+becomes the mechanism rather than an optimisation: holding every action for an
+object is what lets the drain collapse them deliberately (a pending deletion
+supersedes a pending rewrite) instead of racing them. The key collapses
+duplicates *within* an action; only popping by hash collapses *across* actions.
 
 **The re-verify inside the per-item lock is not optional.** A snapshot taken
 at launch is a stale read by the time item N is processed: an uploader may
@@ -679,8 +776,10 @@ consistency predicate would have to learn to distinguish "live" from "marked",
 whereas the side table leaves all existing paths behaving exactly as today and
 confines the new logic to two places — the drain and chunk settle.
 
-**Resolution: serialise on the `pending_actions` row itself.** It is the
-natural mutex, being the one key both parties care about.
+**Resolution: serialise on the deletion row for that hash.** It is the natural
+mutex, being the one key both parties care about. Strictly the mutex is *the
+object*, and the row is how it is expressed while deletion is the only action —
+see §2b on keeping that true if actions multiply.
 
 * **Chunk settle**, in the same transaction as the row insert:
   `SELECT … FOR UPDATE` the queue row, then `DELETE FROM pending_actions
@@ -695,6 +794,16 @@ That gives a clean outcome either way. Uploader first: the queue row is gone
 before the drain can claim it, so the bytes survive. Drain first: it holds the
 row lock, the uploader blocks until the unlink has completed and the queue row
 is gone.
+
+**`SKIP LOCKED` belongs on the drain's side only — never the uploader's.** The
+two directions want opposite behaviour on contention, and the reason is
+asymmetric: the drain has a thousand other rows it could usefully do instead, so
+skipping costs it nothing and a skipped row is simply picked up later. The
+uploader has no alternative work — it needs *this* hash — and skipping would
+mean proceeding as though the object were safe while a drain is committed to
+unlinking it, which is the data-loss outcome this whole section exists to
+prevent. So: drain pops with `FOR UPDATE SKIP LOCKED`, chunk settle takes plain
+`FOR UPDATE` and waits. The wait is bounded by one unlink.
 
 **The remaining edge, which the implementation must handle.** The uploader's
 PUT happens *before* its transaction (durability first). If the drain unlinks
