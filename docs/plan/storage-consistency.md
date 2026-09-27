@@ -1,9 +1,16 @@
-# Plan — Blob reclamation: make deletion durable, retryable, and bounded
+# Plan — Storage consistency: keeping the registry and the backend in agreement
 
 **Status:** design captured 2026-09-27 from a sandbox investigation. Not
 implemented. Triggered by 29 `orphan_blob` findings and two
 `manifest_refcount_mismatch` findings on a live S3 + encryption + cache
 deployment, plus a deliberate network-outage test.
+
+Named for the guarantee rather than one of its mechanisms. It began as
+"blob reclamation" — fixing deletion — but the same window exists on
+creation, and the fix for both is one set of machinery: idempotent
+operations, a durable outbox, and a reconciling sweep. Reclamation is what
+the machinery *does*; consistency between the two stores is what it is
+*for*.
 
 Sibling of `derived-blobs.md` (which owns the *tiers* and what a blob IS)
 and `storage-multi-entry.md` (which owns *which* backend a blob lives on).
@@ -36,9 +43,55 @@ hits the same window; collab just arrives there a hundred times faster.
 Confirmed by reading the orphaned content out of `.blob-cache` — it was
 hand-typed markdown test content, not fixtures.
 
+## What we are actually building, and the invariant it buys
+
+This is a transactional filesystem across two systems that cannot enlist in
+one transaction: PostgreSQL and an object store. Neither can join the other's
+commit, S3 offers no ordering and no rollback, and the only primitives on
+offer are idempotent `PUT`/`DELETE` plus read-after-write. There are exactly
+three tools for that situation, and the plan converges on all three — which
+is a sign the design is conventional rather than clever:
+
+1. **Idempotent operations** — content addressing already gives this. A
+   repeated `PUT` of the same hash is a no-op; a `DELETE` of an absent key is
+   success.
+2. **Durable intent** — `storage.pending_actions` is a transactional outbox.
+   Worth calling it that: the pattern's known pitfalls are at-least-once
+   delivery, an idempotent drain, and poison handling, all of which this plan
+   already carries.
+3. **Reconciliation** — `backend_consistency` is the fsck.
+
+**Exactly-once across that boundary is not available.** Every operation
+therefore picks which side to err on, and both existing choices are the right
+way round:
+
+| operation | order | errs toward | rather than |
+|---|---|---|---|
+| creation | bytes, then row | orphaned bytes (`inconsistent`) | a row without bytes (`data_loss`) |
+| deletion | row, then unlink | bytes outliving their row (`inconsistent`) | deleting live bytes (`data_loss`) |
+
+The system is deliberately biased to **leak space rather than lose data**.
+That is correct, and it has a consequence worth stating plainly: given that
+bias, reconciliation is not optional maintenance bolted on the side — it is
+the other half of the guarantee. A design that errs toward leaking and then
+never sweeps has simply chosen to leak.
+
+So the invariant to hold, and to test against, is not "no orphans" — which
+is unachievable while a process can be killed between two systems. It is:
+
+> At any instant the registry and the backend may disagree. Every
+> disagreement is either (a) recorded in `storage.pending_actions`, or
+> (b) discoverable by `backend_consistency`. Both are bounded and
+> observable.
+
+Where filesystems get to be genuinely transactional, it is because they own
+the device and can order writes with barriers. We own neither, so the bar is
+not "never inconsistent" but "converges, and the gap is visible while it
+lasts". Every item below serves that sentence.
+
 ## Settled decisions
 
-- **Durable intent, in a side table.** `storage.pending_blob_deletions`,
+- **Durable intent, in a side table.** `storage.pending_actions`,
   written in the *same statement* as the row delete. Not a state column on
   `storage.blobs`.
 
@@ -105,9 +158,13 @@ unused table is a half-step; the enqueue lands with it, and at that point
 nothing is ever stranded again even before a drain exists.
 
 ```sql
-CREATE TABLE storage.pending_blob_deletions (
+CREATE TABLE storage.pending_actions (
     hash            TEXT PRIMARY KEY,
-    entry_name      TEXT NOT NULL,
+    action          TEXT NOT NULL DEFAULT 'deletion'
+                         CHECK (action IN ('deletion')),
+    object          TEXT NOT NULL
+                         CHECK (object IN ('blob', 'derived', 'attached')),
+    entry_name      TEXT,
     size_bytes      BIGINT NOT NULL DEFAULT 0,
     requested_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     attempts        INTEGER NOT NULL DEFAULT 0,
@@ -119,11 +176,43 @@ CREATE TABLE storage.pending_blob_deletions (
 
 No FK to `storage.blobs` — the row being gone is the entire point.
 
+**Generalised name and the two discriminators — decided, with the reasoning
+recorded so it is not revisited blindly.** `action` carries one value today,
+and deletion is structurally the only per-blob operation that *needs* a
+queue: rotation (`storage-key-rotation.md:260`) and `backend_migration`
+retry by re-walking `storage.blobs`, which works because the row survives
+the operation and idempotency makes a second pass free. Deletion is the case
+whose completion destroys the record of the work, so the work list has to
+live outside the table it empties.
+
+The column is kept anyway because renaming a table later costs a migration
+with data while naming it right now costs nothing, and because being wrong
+about a name is cheaper than being wrong about the columns. The `CHECK`
+constraint keeps it honest: a second action has to be added deliberately, and
+whoever adds it is forced to look at whether the drain's semantics actually
+transfer — deleting live bytes and losing the only copy mid-rewrite are not
+the same hazard, and a shared drain loop is where that distinction would get
+lost.
+
+`object` is the axis that will actually vary. Every plausible addition is
+still a *deletion*, of something other than a base blob: the derived tier
+(`purge_derived_blobs`, which strands bytes the same way), the attached tier,
+and the objects left on a decommissioned entry after a cutover.
+
+**Why the PK is `hash` alone, not `(hash, object)`.** The tiers dedup to
+shared blobs — the same bytes referenced as a base blob and as a derived
+artifact are ONE object in the backend with one hash. So the queue is keyed
+by *the object to unlink*, not by the row that released it, and one unlink
+settles it however many tiers asked. A second tier enqueueing the same hash
+upserts harmlessly. `object` therefore records the ORIGIN of the request —
+useful for findings and for draining one tier at a time — and is not part of
+identity.
+
 Column rationale, since a migration is the hardest thing to revise:
 
 | column | why it earns its place |
 |---|---|
-| `entry_name` | **The one that is easy to miss.** GC unlinks via the *active* backend. If a storage cutover happens between enqueue and drain, a queued hash names an object on the OLD entry; draining against the active one either fails or deletes from the wrong bucket. Cheap to record now, unfixable later. |
+| `entry_name` | **The one that is easy to miss.** GC unlinks via the *active* backend. If a storage cutover happens between enqueue and drain, a queued hash names an object on the OLD entry; draining against the active one either fails or deletes from the wrong bucket. Nullable — see the open question below. |
 | `attempts`, `last_attempt_at` | per-item backoff, and the input to parking |
 | `last_error` | without it a parked entry is a mystery at 3am |
 | `parked_at` | the permanent-failure case above |
@@ -134,12 +223,27 @@ The enqueue folds into the existing delete, so atomicity costs nothing:
 
 ```sql
 WITH reaped AS (
-  DELETE FROM storage.blobs WHERE ctid = ANY(…) RETURNING hash, size_bytes
+  DELETE FROM storage.blobs WHERE ctid = ANY(…) RETURNING hash, size
 )
-INSERT INTO storage.pending_blob_deletions (hash, size_bytes, entry_name)
-SELECT hash, size_bytes, $3 FROM reaped
-ON CONFLICT (hash) DO UPDATE SET requested_at = now(), attempts = 0;
+INSERT INTO storage.pending_actions (hash, object, size_bytes, entry_name)
+SELECT hash, 'blob', size, $3 FROM reaped
+ON CONFLICT (hash) DO UPDATE
+   SET requested_at = now(), attempts = 0, last_error = NULL, parked_at = NULL;
 ```
+
+The upsert resets the attempt bookkeeping deliberately: a fresh deletion
+request is not a continuation of a previously failed one, and a hash that was
+parked, re-uploaded and dereferenced again deserves a clean slate.
+
+**Open question — `entry_name` nullability.** The plan originally specified
+`NOT NULL`, which cannot be implemented as written: `DedupService` holds a
+hot-swappable backend stack (`AppState.blob_backend_hot_swap`) that a cutover
+replaces at runtime, and neither the stack nor its wrapper reports the entry
+it was built for, so there is no honest value to write at enqueue time.
+Either the column is nullable, with NULL meaning "drain through whatever
+backend is active" — precisely today's behaviour, so no regression — or this
+plan grows a prerequisite to make the backend stack report its current entry.
+Undecided.
 
 The existing best-effort unlink then stays exactly as written — it simply
 deletes the queue row on success instead of shrugging on failure.
@@ -162,7 +266,44 @@ but no more observable than before.
 
 **2d — `backend_consistency` repair arm** that enqueues discovered orphans
 (see Settled decisions). This is the only route by which the 29 existing
-ones become reclaimable.
+ones become reclaimable — and, per 2e, the permanent recovery path for the
+creation side too, not a one-off cleanup.
+
+**2e — The creation side has the same window, and it cannot be closed.**
+
+The live write path is bytes-then-row: `store_from_stream` writes to the
+backend, then inserts the `storage.blobs` row. `backend_consistency` names
+this in its grace-window comment — "the write path is
+durability-before-visibility, so bytes exist briefly before their row does.
+Without this every in-flight upload reads as an orphan."
+
+That is the deletion bug mirrored, and the difference is only frequency.
+Deletion's second step is a network call that fails routinely, which is how
+29 accumulated. Creation's second step is a local DB insert that usually
+succeeds, and when it merely *errors* the caller can compensate by releasing
+what it just stored. The irreducible case is a **crash or kill between the
+two**, where no compensation code runs at all.
+
+It cannot be fixed by reordering: row-first is precisely what the dead
+`register_file_deferred` write-behind path does, and it trades stranded bytes
+for a row pointing at bytes that never arrived — `inconsistent` traded for
+`data_loss`. Bytes-first is the right call and the residue is its price.
+
+Two consequences:
+
+* The fsck is **permanent infrastructure**, not a migration aid. Creation-side
+  crash residue will keep appearing at some low rate forever, so on a remote
+  backend the bucket walk wants a periodic schedule, not only an admin button.
+* **To verify before asserting any of this:** whether the upload path actually
+  does compensate — release the just-stored blob — when the row insert fails.
+  If it does not, the error case is stranding bytes too, at a far higher rate
+  than crashes, and that is a bug in its own right rather than an accepted
+  window.
+
+Worth noting the dead write-behind path is itself a hazard: it is implemented
+in the repository, the port, the stubs and a test, with no production caller
+and nothing in `di.rs`. Anyone wiring it up later would silently adopt the
+`data_loss` ordering. Either delete it or document why it is parked.
 
 ### 3. Backoff that actually backs off
 
@@ -178,33 +319,50 @@ It self-heals and loses nothing, so severity is low; the fix belongs on the
 collab flush tick (per-document backoff after consecutive transient
 failures), not in the decorator.
 
-### 4. The same-content refcount leak
+### 4. The same-content refcount leak (`manifest_refcount_mismatch`)
 
-`file_blob_write_repository.rs:253`:
+Root cause is a single line — `file_blob_write_repository.rs:253`:
 
 ```rust
 // Decrement old blob ref (only if hash changed, best-effort)
 if old_hash != new_hash
 ```
 
-The caller has already taken a reference — `write_content` calls
-`store_from_stream` (+1) and then swaps. When content is unchanged,
-`old_hash == new_hash`, the release is skipped, and the +1 stands. **Every
-same-content rewrite leaks exactly one reference**, which is the observed
-`stored: 2, actual: 1, delta: -1`.
+The caller has **already taken a reference**: `write_content` calls
+`store_from_stream` (+1) and then swaps (`di.rs:4040`). When the content is
+unchanged, `old_hash == new_hash`, the release is skipped, and that +1
+stands. **Every same-content rewrite leaks exactly one reference** — which
+is precisely the observed `stored: 2, actual: 1, delta: -1`, on two files of
+66 and 133 bytes.
 
-Collab reaches it whenever a session re-flushes unchanged text: the
-`last_flushed_content_hash` short-circuit is in-memory per session, so any
-teardown — restart, idle-GC reap, eviction, reconnect — loses it and the next
-flush rewrites identical bytes.
+The guard reads as deliberate ("nothing changed, nothing to release"), and it
+would be right in isolation. It is wrong *given* the caller's increment: the
++1 has to be undone whether or not the hash moved.
+
+Collab reaches it whenever a session re-flushes unchanged text. The
+`flush_to_blob` short-circuit key `last_flushed_content_hash` is in-memory
+and per-session, so any teardown — restart, idle-GC reap, eviction,
+reconnect — loses it, and the next flush rewrites identical bytes through
+the leaking path. Any re-upload or WebDAV PUT of unchanged content does the
+same; collab just gets there far more often.
 
 Belongs in this plan because it is the *same subsystem pointed the other
-way*: leaked references mean a blob never reaches zero, so it is never
-queued for deletion at all. Fixing reclamation while references leak
-upward just moves where the space is wasted.
+way*: a leaked reference means a blob never reaches zero, so it is never
+queued for deletion at all. Fixing reclamation while references leak upward
+only moves where the space is wasted.
 
-Guard carefully — this is refcount code, and an over-correction reaps live
-content. Data loss beats wasted space as a severity.
+**Guard this one carefully.** It is refcount code, and an over-correction
+reaps live content: the failure mode of getting it wrong is `data_loss`,
+against `inconsistent` for the bug itself. The fix wants the release to
+happen unconditionally with the increment it pairs with — ideally by making
+the pairing explicit at the call site rather than leaving two functions to
+agree about it — plus a test that a same-content rewrite leaves `ref_count`
+unchanged across N repeats.
+
+Note this is the *third* place in this investigation where an increment and
+its release disagree about the same-hash case; the attached-blob path has the
+same shape in a different table. Worth checking whether one fix covers all
+of them before writing three.
 
 ### 5. Boot: distinguish "unreachable" from "misconfigured"
 
