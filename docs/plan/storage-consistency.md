@@ -237,7 +237,7 @@ nothing is ever stranded again even before a drain exists.
 
 ```sql
 CREATE TABLE storage.pending_actions (
-    hash            TEXT PRIMARY KEY,
+    hash            TEXT NOT NULL,
     action          TEXT NOT NULL DEFAULT 'deletion'
                          CHECK (action IN ('deletion')),
     object          TEXT NOT NULL
@@ -248,9 +248,17 @@ CREATE TABLE storage.pending_actions (
     attempts        INTEGER NOT NULL DEFAULT 0,
     last_attempt_at TIMESTAMPTZ,
     last_error      TEXT,
-    parked_at       TIMESTAMPTZ
+    parked_at       TIMESTAMPTZ,
+    PRIMARY KEY (hash, action)
 );
 ```
+
+Enqueue is therefore `ON CONFLICT (hash, action)`, and every read that means
+"is this object queued for deletion" must say
+`WHERE hash = $1 AND action = 'deletion'` rather than matching on `hash`
+alone — a bare-`hash` predicate is correct today and silently wrong the day a
+second action exists, which is the kind of latent break worth spending a
+composite key to avoid.
 
 No FK to `storage.blobs` — the row being gone is the entire point.
 
@@ -277,14 +285,35 @@ still a *deletion*, of something other than a base blob: the derived tier
 (`purge_derived_blobs`, which strands bytes the same way), the attached tier,
 and the objects left on a decommissioned entry after a cutover.
 
-**Why the PK is `hash` alone, not `(hash, object)`.** The tiers dedup to
-shared blobs — the same bytes referenced as a base blob and as a derived
-artifact are ONE object in the backend with one hash. So the queue is keyed
-by *the object to unlink*, not by the row that released it, and one unlink
-settles it however many tiers asked. A second tier enqueueing the same hash
-upserts harmlessly. `object` therefore records the ORIGIN of the request —
-useful for findings and for draining one tier at a time — and is not part of
-identity.
+**The PK is `(hash, action)` — and NOT `(hash, object)`.** Two separate
+decisions, each with its own reason.
+
+*`action` is in the key* because otherwise the column is future-proofing that
+does not work. With `hash` alone the table holds exactly one action per
+object, so the first time a second action type exists, enqueueing it for a
+hash that already has a pending deletion would either clobber that deletion
+(`ON CONFLICT DO UPDATE`) or be silently dropped (`DO NOTHING`) — a
+multi-action table with a single-action key. Cheap to get right now,
+expensive later.
+
+*`object` is NOT in the key* because the tiers dedup to shared blobs: the same
+bytes referenced as a base blob and as a derived artifact are ONE object in
+the backend with one hash. Keying on it would create two rows for one object
+and therefore two unlinks, the second a no-op — harmless but wasteful, and it
+would break the useful property that one unlink settles the hash however many
+tiers released it. So `object` records the ORIGIN of the request — useful for
+findings and for draining one tier at a time — and is not part of identity.
+
+The consequence for §2f: chunk settle cancels with
+`DELETE … WHERE hash = $1 AND action = 'deletion'`, and takes its
+`FOR UPDATE` on the same predicate. It must cancel *the deletion* specifically
+rather than every pending action for that hash — a future action on the same
+object is not something an upload has any business discarding.
+
+Note this is orthogonal to the resurrection race. That race is a queued
+deletion against a **live synchronous upload**, not two queued rows; creation
+is not and should not become a queued action (durability-first, then the row —
+see §2e). The key shape neither causes nor prevents it.
 
 Column rationale, since a migration is the hardest thing to revise:
 
@@ -303,9 +332,9 @@ The enqueue folds into the existing delete, so atomicity costs nothing:
 WITH reaped AS (
   DELETE FROM storage.blobs WHERE ctid = ANY(…) RETURNING hash, size
 )
-INSERT INTO storage.pending_actions (hash, object, size_bytes, entry_name)
-SELECT hash, 'blob', size, $3 FROM reaped
-ON CONFLICT (hash) DO UPDATE
+INSERT INTO storage.pending_actions (hash, action, object, size_bytes, entry_name)
+SELECT hash, 'deletion', 'blob', size, $3 FROM reaped
+ON CONFLICT (hash, action) DO UPDATE
    SET requested_at = now(), attempts = 0, last_error = NULL, parked_at = NULL;
 ```
 
@@ -344,33 +373,161 @@ it anyway.
 The existing best-effort unlink then stays exactly as written — it simply
 deletes the queue row on success instead of shrugging on failure.
 
-**2b — The drain job.** Scheduled, budget-bounded per tick, per-item
+**2b — The drain job, `backend_reclaim`.** Scheduled, budget-bounded per tick, per-item
 exponential backoff keyed on `attempts`, parking past a limit. Idempotent
 and incremental, which is what makes it *safe to schedule* — unlike a full
 sweep. Deleting an object that is already absent is success, not an error.
 
-**Run shape — snapshot at launch, new arrivals wait for the next run.** Select
-the candidate batch when the run starts (oldest `requested_at` first,
-`parked_at IS NULL`, bounded by the tick budget) and process exactly that set.
-Anything enqueued mid-run is picked up next time.
+The name puts the subject first like its siblings (`backend_rotate`,
+`backend_migration`, `backend_consistency`) — the subject is the storage
+backend, because backend I/O is all this job does. `reclaim` over `purge` or
+`unlink`: it describes the outcome an operator cares about (bytes come back)
+rather than the syscall, and it stays distinct from `dedup_gc`, which is the
+DB-side half. The division of labour is worth stating plainly, since two jobs
+now participate in one deletion: **`dedup_gc` decides what is unreferenced and
+enqueues; `backend_reclaim` unlinks bytes and clears the row.** Neither does
+the other's work, and `dedup_gc` stops touching the backend entirely — which
+is what turns today's best-effort unlink into something with a retry.
 
-That is the right default for two reasons. The work per run is bounded and
+**Run shape — a cursor taken at launch, new arrivals wait for the next run.**
+The run records a boundary when it starts, then pops rows at or below it
+(oldest `requested_at` first, `parked_at IS NULL`, bounded by the tick budget),
+deleting each as it settles. Anything the engine pushes mid-run sits above the
+cursor and is invisible to this run; when the run terminates it may re-arm
+immediately if work remains, rather than waiting for the next tick.
+
+A **cursor, not a materialised batch** — the distinction matters for more than
+style. A batch selected into memory at launch is lost the moment the run
+pauses, whereas a cursor is exactly what `RecoverableJobHandler` already
+checkpoints, so pause/resume and the cancel poll work with no extra machinery
+and the run never holds the candidate set in memory. This is the same shape
+every other recoverable job here uses.
+
+Two reasons this is the right default. The work per run is bounded and
 predictable, which is what a budgeted job needs; and the drain never chases a
-moving target, so a busy instance cannot starve the run into never finishing.
+moving target, so a busy instance cannot starve the run into never finishing —
+**termination is what the cursor buys.**
+
+**The cursor is a fairness device, not a correctness device**, and that is the
+property that makes it safe to be sloppy about. Because a settled row is
+*deleted*, nothing marks a row as "seen", so a row this run misses — committed
+after the scan passed its position, or with a `requested_at` from a
+transaction that started before the cursor was taken and committed after (`now()`
+is transaction-start time, so timestamp order is not commit order) — is simply
+still there next run, under a fresh and larger boundary. The worst case for a
+mis-ordered row is a delayed reclaim, never a permanent skip. Contrast a
+keyset cursor over an append-only table, where passing a row means losing it.
+
+**Squashing happens at enqueue, by the key, not at drain.** With
+`PRIMARY KEY (hash, action)` there is at most one row per object per action, so
+two tiers releasing the same hash collapse into one row on insert and one
+unlink settles both. There is nothing for the run to squash at launch — it is
+structural rather than a step. It stops being free only if the key later
+widens, where "delete" and a hypothetical "rewrite" do not commute.
+
+**A stop is a re-plan opportunity, and that is where the optimisations live.**
+A run that pauses, is cancelled, or is killed resumes by taking a *fresh*
+boundary and re-planning over whatever the queue now holds, rather than
+restoring the old one. Safe by the paragraph above — the cursor carries no
+correctness — and it is what makes three optimisations available that a fixed
+in-memory batch would foreclose:
+
+* **Batch the backend calls.** S3 `DeleteObjects` takes up to 1000 keys per
+  request and Azure has its own batch form, so a re-plan can coalesce the
+  popped rows into bulk calls. On a remote backend this is the dominant cost by
+  a wide margin — a thousand round trips collapsing into one — and it is
+  reachable only if the run is free to group rows at plan time instead of
+  walking a pre-committed list one at a time.
+
+  The port cannot express this today — `blob_storage_ports.rs:203` has only
+  single-hash `delete_blob`. So it needs a `delete_blobs(&[&str])` alongside it,
+  as a **default trait method that loops over `delete_blob`** per the house rule
+  (`AGENTS.md` § Code duplication: shared port behaviour → default method). Every
+  backend then keeps working unchanged and S3 overrides it with `DeleteObjects`.
+  Worth treating as optional for the first cut: the queue is already a
+  correctness fix without it, and a bulk delete whose partial-failure reporting
+  is mishandled would undo the retry guarantee the queue exists to provide —
+  `DeleteObjects` returns per-key errors in a 200 response, so "the call
+  succeeded" is not "the keys are gone".
+* **Bulk pre-filter before paying for locks.** One anti-join against
+  `storage.blobs` and `storage.chunk_manifests` drops every hash that has since
+  become referenced again, so the run does not take a row lock and a re-verify
+  per obviously-live entry. Cheaper the longer the queue has been waiting,
+  which is exactly the backlog case.
+* **Re-squash.** Free today, since `PRIMARY KEY (hash, action)` means the
+  insert already collapsed duplicates — but the hook belongs in the plan step
+  so it stays free to add if the key ever widens.
+
+Batching does move the lock granularity off pure per-item: lock a window of N
+rows `FOR UPDATE`, re-verify them, issue one bulk delete, delete the rows,
+commit. That is a **tunable**, not a reversal of the rule above — the objection
+was to holding locks for a whole *run*, and a window of ~100 rows held for one
+round trip is a different trade. Contention stays confined to the hashes in
+that window, so an upload collides only if it needs one of those exact
+hashes — vanishingly unlikely for content-addressed chunks, and correct rather
+than merely unlikely because it then simply waits.
+
+**The drain is concurrent, and the mechanism is `SKIP LOCKED`, not sharding.**
+Nothing about the design is inherently sequential, and the backends take
+parallel calls by construction — every layer is `&self` returning `BoxFut`, and
+`DedupService` already runs bounded windows in four places
+(`CHUNK_UPLOAD_CONCURRENCY = 8` at `dedup_service.rs:1408`, `VERIFY_CONCURRENCY = 16`
+and `VERIFY_MANIFEST_CONCURRENCY = 8` at `:3152`, plus a generic window helper
+at `:484`). Note in particular that **the very loop this plan is fixing is
+already concurrent**: the best-effort unlink at `:3611` sits inside
+`buffer_unordered(…)` at `:3617`. So the drain inherits an established pattern
+and should be concurrent from the first cut. On a remote backend it is the
+difference between sequential RTT-bound throughput — ~10-20 deletions/s at
+50-100 ms — and something that clears a post-outage backlog.
+
+**Hash could shard the work, but it should not.** Sharding by
+`hashtext(hash) % N` is *static* partitioning: shard assignment is fixed before
+the work is known, so a shard that happens to hold the failing or parked rows
+idles while its neighbour is still working, and the worker count has to be
+decided up front. `SELECT … FOR UPDATE SKIP LOCKED` gets the same parallelism
+as dynamic work-stealing — workers pop disjoint rows, self-balancing, no shard
+key, no rebalancing, no coordination. It appears nowhere in the codebase today,
+so it is a deliberate addition rather than an existing convention.
+
+It also composes with §2f in a way that is worth having on purpose: the drain's
+pop uses `FOR UPDATE SKIP LOCKED`, so a row an uploader is mid-cancel on is
+**skipped rather than waited on**. The uploader wins the race, the drain moves
+straight to the next row, and the skipped row is simply gone by then — or
+picked up by a later run, which is safe precisely because the cursor carries no
+correctness. Plain `FOR UPDATE` would instead stall a drain worker behind a
+user transaction, which is the coupling this whole section is trying to remove.
+
+Where hash genuinely matters is the one place it is already handled: S3 scales
+request rate per key prefix, so a workload hammering one prefix throttles. Blob
+keys are content-hash-derived and therefore uniformly spread across the
+keyspace by construction — the prefix spreading that S3 guidance asks for is
+free here, and needs no deliberate sharding. Recorded so nobody adds sharding
+later for a throughput reason that does not apply.
+
+Priority among the three, since they are often conflated: **batching (~1000×)
+beats concurrency (~8-16×) beats sharding (~1×, given `SKIP LOCKED`).** And
+concurrent per-item transactions want the maintenance pool rather than the user
+pool (`infrastructure/db.rs`), which is exactly what that split exists for.
 
 It does make the **schedule mandatory** rather than nice-to-have: with
 new arrivals deferred to the next run, an on-demand-only job leaves fresh
 entries waiting indefinitely, which is precisely today's `dedup_gc` failure.
+The re-arm is a catch-up path for a backlog, not a substitute for a schedule,
+and it needs a guard: re-arm only when the previous run actually settled rows.
+Re-arming on a run that achieved nothing would spin against a queue whose
+entries all fail and have not yet parked.
 
-**Locking is per item, NOT per run.** The snapshot is for scheduling; the lock
-is for correctness, and they belong at different granularities:
+**Locking is per item, NOT per run.** The cursor is for scheduling and
+termination; the lock is for correctness, and they belong at different
+granularities:
 
-* A run-wide lock — taking all the selected rows `FOR UPDATE` for the duration
+* A run-wide lock — taking every row below the cursor `FOR UPDATE` for the duration
   — would block chunk settle's cancel (§2f) for the whole run. With a slow
   backend and a deep backlog that means uploads stalling behind the drain,
   reintroducing exactly the foreground-latency coupling that moving unlinks
   off the critical path was meant to remove.
-* So: snapshot without locking, then **one short transaction per item** —
+* So: pop under the cursor without a run-wide lock, then **one short
+  transaction per item** (or per batch window, above) —
   `SELECT … FOR UPDATE` that single row, re-verify, unlink, delete the row,
   commit. An uploader then contends only on the specific hash it needs, and
   only for one unlink's duration.
@@ -527,7 +684,9 @@ natural mutex, being the one key both parties care about.
 
 * **Chunk settle**, in the same transaction as the row insert:
   `SELECT … FOR UPDATE` the queue row, then `DELETE FROM pending_actions
-  WHERE hash = $1` — cancelling the deletion.
+  WHERE hash = $1 AND action = 'deletion'` — cancelling the deletion, and only
+  that. An upload has no business discarding some future action queued against
+  the same object.
 * **Drain**, per item: `SELECT … FOR UPDATE` the queue row, re-verify no
   `storage.blobs` row and no manifest reference exists, unlink, then delete
   the queue row — all inside that transaction.
