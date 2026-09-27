@@ -349,6 +349,71 @@ exponential backoff keyed on `attempts`, parking past a limit. Idempotent
 and incremental, which is what makes it *safe to schedule* — unlike a full
 sweep. Deleting an object that is already absent is success, not an error.
 
+**Run shape — snapshot at launch, new arrivals wait for the next run.** Select
+the candidate batch when the run starts (oldest `requested_at` first,
+`parked_at IS NULL`, bounded by the tick budget) and process exactly that set.
+Anything enqueued mid-run is picked up next time.
+
+That is the right default for two reasons. The work per run is bounded and
+predictable, which is what a budgeted job needs; and the drain never chases a
+moving target, so a busy instance cannot starve the run into never finishing.
+
+It does make the **schedule mandatory** rather than nice-to-have: with
+new arrivals deferred to the next run, an on-demand-only job leaves fresh
+entries waiting indefinitely, which is precisely today's `dedup_gc` failure.
+
+**Locking is per item, NOT per run.** The snapshot is for scheduling; the lock
+is for correctness, and they belong at different granularities:
+
+* A run-wide lock — taking all the selected rows `FOR UPDATE` for the duration
+  — would block chunk settle's cancel (§2f) for the whole run. With a slow
+  backend and a deep backlog that means uploads stalling behind the drain,
+  reintroducing exactly the foreground-latency coupling that moving unlinks
+  off the critical path was meant to remove.
+* So: snapshot without locking, then **one short transaction per item** —
+  `SELECT … FOR UPDATE` that single row, re-verify, unlink, delete the row,
+  commit. An uploader then contends only on the specific hash it needs, and
+  only for one unlink's duration.
+
+**The re-verify inside the per-item lock is not optional.** A snapshot taken
+at launch is a stale read by the time item N is processed: an uploader may
+have resurrected that hash in between. Re-checking `storage.blobs` (and
+manifest references) after taking the row lock is what makes the snapshot
+safe, and it is the same check §2f requires. Without it the snapshot model is
+precisely the stale-read hazard.
+
+**"Only one job runs at a time, so no lock is needed" — does not hold, and is
+the most natural wrong turn here.** Single-job serialisation removes
+drain-vs-drain contention, which was never the problem. The counterparty in
+§2f is a **user upload**: an ordinary `POST /api/files/upload` served while
+the job runs. Nothing freezes the request path during a GC or drain —
+`backend_migration` has a readonly mode precisely because it needs one, and
+the drain deliberately does not. So job-level mutual exclusion says nothing
+about the race that matters.
+
+The unlink is a network call and cannot be inside a transaction with the
+uploader's insert, so there are only three options: hold a lock across it,
+make the losing race recoverable, or keep the window small enough not to
+matter. The third is what today relies on (`GC_ORPHAN_GRACE_SECS` covering a
+sub-second gap) and is exactly the property a deferred queue destroys. The
+second is unavailable, because the uploader keeps no copy of bytes it did not
+write (idempotent-skip PUT). Hence a lock.
+
+The cost is small enough not to argue about: one row, held for the duration of
+one backend DELETE, contended only by an upload that needs that exact hash. If
+transactions spanning network I/O ever become a problem, the replacement is a
+**lease** — claim the row with an expiry, release it after the unlink, and have
+chunk settle treat backend bytes as untrustworthy while a live claim exists
+(rewriting with the replace variant). Same guarantee, no transaction held
+across I/O, more moving parts. Start with `FOR UPDATE`.
+
+**On squashing:** with `hash` as the primary key there is at most one row per
+object, so duplicates cannot accumulate and squashing is already implicit in
+the upsert. Keep the idea in mind only if the key ever widens (say to
+`(hash, action)`), where two pending actions on one object would need
+collapsing — and where the collapse rule stops being obvious, since "delete"
+and some future "rewrite" do not commute.
+
 This also closes a gap found on the way: `dedup_gc` is registered
 `None, // on-demand` and nothing schedules it, so on any deployment where
 nobody clicks it, reclaimable bytes accumulate forever. On S3 that is
