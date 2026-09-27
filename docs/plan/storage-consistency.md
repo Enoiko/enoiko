@@ -144,9 +144,86 @@ refcount surfaces (`storage.blobs.ref_count` and
 tracked separately.
 
 Collapsing to manifests-with-chunks everywhere removes a class of dual-path
-bugs rather than fixing instances of it. Needs a migration job for existing
-installs (whole-file blob → single-chunk manifest), which is mechanical but
-must be resumable and must not change any content hash.
+bugs rather than fixing instances of it.
+
+**The migration already exists.** `DedupService::spawn_legacy_rechunk()`,
+launched from `di.rs:494` behind `OXICLOUD_LEGACY_RECHUNK` (default `true`),
+idempotent and incremental, a no-op via one `COUNT` once converged. So this
+item is not "write a migration" — it is **confirm convergence, then delete
+the legacy path.**
+
+Note it re-reads and re-chunks rather than wrapping. A metadata-only wrap is
+possible and tempting — `file_hash` is `blake3(content)` (`file_hasher`
+accumulates the raw data, `dedup_service.rs:2085`), so a legacy blob `H`
+could become `chunk_manifests(file_hash = H, chunk_hashes = [H])` with no
+file row rewritten and no bytes moved. It would unify the code model for
+free. It is still the wrong choice: a single-chunk manifest leaves Range
+reads and partial decrypts paying for the whole blob, which is the reason the
+existing task does the expensive thing. Recorded so nobody "optimises" the
+migration into uselessness later.
+
+**1a — Convert the background task into a job: `backend_rechunk`.** A spawned
+task has no admin trigger, no run history, no findings, and no cursor anyone
+can see — so "has this converged on my instance?" is answerable only by
+reading boot logs. As a `RecoverableJobHandler` in the `thumb_*_import` mould
+it gains all of those, plus crash recovery and pause/resume from the
+recoverable-runs engine.
+
+Naming: `backend_rechunk`, matching `backend_rotate`'s verb form. Not
+`backend_chunk_migration` — `backend_migration` already means "move to
+another storage entry", so that reads as migrating chunks to another backend.
+The `backend_*` prefix is right because the job genuinely reads and rewrites
+backend objects.
+
+**1b — `OXICLOUD_LEGACY_RECHUNK` goes away.** Not because its stated reason
+was wrong — "disable on metered remote backends where the one-time re-read of
+every legacy blob should be scheduled deliberately" is a real operational
+need, and on S3 with encryption it is the common case. It goes away because
+converting to a job makes it **redundant**: an admin-triggerable job is
+schedulable by definition, and `OXICLOUD_STARTUP_JOBS` already expresses
+"run this at boot or not". Two knobs for one decision is the defect; the work
+itself becomes mandatory because deleting the legacy path depends on it.
+
+Follow the house deprecation path rather than removing it outright — warn at
+boot when the variable is still set, pointing at `OXICLOUD_STARTUP_JOBS`, and
+drop it next major. Silently ignoring a set variable that used to prevent a
+full re-read of every blob on a metered backend would be an unpleasant
+surprise.
+
+**1c — Make convergence visible, then delete.** A consistency finding while
+any legacy whole-file blob remains, so "is it safe to remove the legacy
+path?" is answerable from the admin panel instead of by grepping. The legacy
+code is only removable once that finding is empty across the installs that
+matter, which is a release-timing decision, not a code one.
+
+Mark the sites now with a greppable tag so removal is mechanical rather than
+archaeological:
+
+```rust
+// LEGACY-WHOLE-FILE-BLOB: removable once `backend_rechunk` has converged
+// everywhere; see docs/plan/storage-consistency.md §1.
+```
+
+Known sites from a first pass: the `remove_reference` legacy branch
+(`dedup_service.rs:2499-2514`), `blob_reference_sources.rs:40`,
+`files_consistency_service.rs:111`, and three in `encrypted_blob_backend.rs`
+where the unbounded-read case exists *only* for legacy blobs — that last
+group is the one that actually costs something, since it is why the decrypt
+path carries an unbounded buffer at all.
+
+**1d — Consider one walk for two jobs.** `backend_rotate` cannot do this work
+— it is object-*preserving* by design, rewriting the same key via
+`put_blob_from_bytes_replace` so that the hash and key never change, whereas
+re-chunking is object-*multiplying* (one object becomes N chunk objects plus
+a manifest row). But both pay the same dominant cost: **a full read of every
+blob**, which on a remote backend is the egress bill and the wall-clock, not
+the CPU. They differ only in what they do with the already-decrypted bytes.
+
+So on a metered backend, running both in one pass roughly halves the
+dominant cost. Either share the per-blob walk (cursor, resume, findings —
+machinery `backend_rotate` already has) behind a pluggable per-blob decision,
+or at minimum document that the two should be scheduled together. Relevant to
+any S3 + encryption deployment, which pays twice today.
 
 **Prerequisite for nothing here, simplifier for everything.** Do it first if
 capacity allows; do not block §2/§3 on it.
