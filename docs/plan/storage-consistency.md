@@ -289,7 +289,7 @@ Column rationale, since a migration is the hardest thing to revise:
 
 | column | why it earns its place |
 |---|---|
-| `entry_name` | **The one that is easy to miss.** GC unlinks via the *active* backend. If a storage cutover happens between enqueue and drain, a queued hash names an object on the OLD entry; draining against the active one either fails or deletes from the wrong bucket. Nullable — see the open question below. |
+| `entry_name` | **The one that is easy to miss.** GC unlinks via the *active* backend. If a storage cutover happens between enqueue and drain, a queued hash names an object on the OLD entry; draining against the active one either fails or deletes from the wrong bucket. **Nullable**, and deliberately so — see below: NULL means "drain via the active backend", because nothing can report the entry's name at enqueue time. `NOT NULL` is reachable only after that prerequisite. |
 | `attempts`, `last_attempt_at` | per-item backoff, and the input to parking |
 | `last_error` | without it a parked entry is a mystery at 3am |
 | `parked_at` | the permanent-failure case above |
@@ -312,15 +312,33 @@ The upsert resets the attempt bookkeeping deliberately: a fresh deletion
 request is not a continuation of a previously failed one, and a hash that was
 parked, re-uploaded and dereferenced again deserves a clean slate.
 
-**Open question — `entry_name` nullability.** The plan originally specified
+**`entry_name` is nullable — decided.** The plan originally specified
 `NOT NULL`, which cannot be implemented as written: `DedupService` holds a
 hot-swappable backend stack (`AppState.blob_backend_hot_swap`) that a cutover
 replaces at runtime, and neither the stack nor its wrapper reports the entry
 it was built for, so there is no honest value to write at enqueue time.
-Either the column is nullable, with NULL meaning "drain through whatever
-backend is active" — precisely today's behaviour, so no regression — or this
-plan grows a prerequisite to make the backend stack report its current entry.
-Undecided.
+Making it `NOT NULL` would mean writing a guess.
+
+NULL therefore means **"drain through whatever backend is active"**, which is
+precisely today's behaviour and so introduces no regression. The column
+exists now because adding it later is cheap while backfilling it is not — an
+existing row's entry would be unknowable.
+
+**What makes NULL safe, and when to revisit.** The ambiguity only bites if a
+cutover lands *while the queue is non-empty*: a hash enqueued against entry A
+would then be drained against entry B, either failing or — worse — deleting
+from the wrong bucket. That is avoidable operationally rather than
+structurally: **drain the queue to empty as part of the cutover procedure**,
+which fits where `backend_migration` already freezes writes (see
+`storage-multi-entry.md` on readonly/engage semantics). A drained queue has
+no ambiguous rows, so NULL stays correct indefinitely.
+
+So the trigger to revisit is specific: either cutovers start happening
+without a drain step, or the backlog is routinely deep enough that draining
+it first is impractical. Until one of those is true, populating the column
+would require a prerequisite (teach the backend stack to report its current
+entry) whose only payoff is removing a step from a procedure that should have
+it anyway.
 
 The existing best-effort unlink then stays exactly as written — it simply
 deletes the queue row on success instead of shrugging on failure.
@@ -371,11 +389,19 @@ Two consequences:
 * The fsck is **permanent infrastructure**, not a migration aid. Creation-side
   crash residue will keep appearing at some low rate forever, so on a remote
   backend the bucket walk wants a periodic schedule, not only an admin button.
-* **To verify before asserting any of this:** whether the upload path actually
-  does compensate — release the just-stored blob — when the row insert fails.
-  If it does not, the error case is stranding bytes too, at a far higher rate
-  than crashes, and that is a bug in its own right rather than an accepted
-  window.
+* **Verified: the upload path does compensate.** `save_file_with_blob_impl`
+  calls `self.dedup.remove_reference(blob_hash)` on three distinct error
+  paths (`file_blob_write_repository.rs:298`, `:366`, `:376`), releasing the
+  just-stored blob when the row cannot be written. So the error case is NOT
+  stranding bytes, and creation-side residue really is crash-only — an
+  accepted window rather than a bug. This is what keeps §2e a design note
+  instead of a fifth work item.
+
+  One residual: the compensation can itself fail, and the code logs
+  `rollback_err` and moves on. That leaves a stranded blob, but it needs both
+  the insert and the release to fail in the same request, so it belongs with
+  the crash case — rare, and recoverable only by the sweep. Which is the
+  argument for the sweep again.
 
 Worth noting the dead write-behind path is itself a hazard: it is implemented
 in the repository, the port, the stubs and a test, with no production caller
