@@ -1,13 +1,15 @@
 # These owners will be the default owners for everything in the repo.
 # Unless a later match takes precedence, they will be requested for
 # review when someone opens a pull request.
-* @DioCrafts
+* @DioCrafts @EdouardVanbelle
 
 # Specific file and directory ownership
-/src/domain/          @DioCrafts
-/src/application/     @DioCrafts
-/src/infrastructure/  @DioCrafts
-/src/interfaces/      @DioCrafts
-/static/              @DioCrafts
-/db/                  @DioCrafts
-*.md                  @DioCrafts
+/src/domain/          @DioCrafts @EdouardVanbelle
+/src/application/     @DioCrafts @EdouardVanbelle
+/src/infrastructure/  @DioCrafts @EdouardVanbelle
+/src/interfaces/      @DioCrafts @EdouardVanbelle
+/static/              @DioCrafts @EdouardVanbelle
+/frontend/            @DioCrafts @EdouardVanbelle
+/db/                  @DioCrafts @EdouardVanbelle
+*.md                  @DioCrafts @EdouardVanbelle
+
