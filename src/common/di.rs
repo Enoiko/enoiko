@@ -187,6 +187,11 @@ impl AppServiceFactory {
         );
         // Initialize thumbnail directories
         thumbnail_service.initialize().await?;
+        // Same rationale as the file-content sampler above: free when no
+        // recorder is installed. Worth having specifically because this tier
+        // is easy to mistake for broken — the thumbnail handler 304s above
+        // moka, so a warm single client leaves it near-empty by design.
+        thumbnail_service.spawn_metrics_sampler();
 
         // Chunked upload service for large files (>10MB).
         // Root for both REST (`/api/uploads/...`) and NC (`/dav/uploads/...`)

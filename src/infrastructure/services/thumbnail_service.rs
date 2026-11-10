@@ -1776,11 +1776,125 @@ impl ThumbnailService {
 
     /// Get cache statistics
     pub async fn get_stats(&self) -> ThumbnailStats {
+        // Settle moka's bookkeeping BEFORE reading the counters.
+        // `entry_count` and `weighted_size` are eventually consistent — they
+        // trail inserts until pending tasks drain — so without this the admin
+        // dashboard reports a cache that looks unused while it is serving
+        // hits. Same reason, same call as `CachedBlobBackend::stats`
+        // ("`run_pending_tasks` first so the admin dashboard doesn't see a
+        // stale value") and `SearchService`.
+        //
+        // This cost it a real investigation (2026-10-25): a restarted server
+        // plus a 304-warm browser plus this lag read as "the moka thumbnail
+        // tier is never used", and the per-request `X-Oxicloud-Cache` header
+        // was the only thing that could distinguish a genuine cold miss from
+        // a gauge that simply had not caught up. `get_stats` is admin-only,
+        // so the sync lands nowhere hot.
+        self.cache.run_pending_tasks().await;
         ThumbnailStats {
             cached_thumbnails: self.cache.entry_count() as usize,
             cache_size_bytes: self.cache.weighted_size() as usize,
             max_cache_bytes: self.max_cache_bytes as usize,
         }
+    }
+
+    /// Spawn a background sampler publishing the moka thumbnail tier's
+    /// occupancy as Prometheus gauges.
+    ///
+    /// Mirrors [`FileContentCache::spawn_metrics_sampler`] — same cadence,
+    /// same gauge triplet, same `describe_gauge!` convention from
+    /// `interfaces/metrics.rs`. The `metrics` crate is a no-op when no
+    /// recorder is installed, so this is free without
+    /// `OXICLOUD_METRICS_LISTEN`.
+    ///
+    /// Why this tier is worth a gauge at all: it is structurally
+    /// under-exercised and that is easy to mistake for breakage. The HTTP
+    /// handler answers `If-None-Match` with a 304 BEFORE consulting moka, so
+    /// a browser with a warm cache never reaches the RAM tier — the entries
+    /// only fill on requests that skip revalidation (hard reload, fresh
+    /// client, cleared cache, a second user on a shared folder). A near-zero
+    /// occupancy on a single-client instance is therefore honest, and the
+    /// gauge is what makes that legible instead of alarming.
+    ///
+    /// NOT exported here: hit/miss counters. This service keeps none, and the
+    /// better source already exists — the per-request `cache_outcome` scope
+    /// records which tier served each thumbnail (moka / `.blob-cache` /
+    /// backend) and surfaces it on `X-Oxicloud-Cache`. Wiring that into
+    /// counters is the follow-up worth having, because it distinguishes the
+    /// three tiers rather than collapsing them to hit-vs-miss.
+    pub fn spawn_metrics_sampler(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        metrics::describe_gauge!(
+            "oxicloud_thumbnail_cache_size_bytes",
+            "Current total weighted size (bytes) of entries in the moka thumbnail cache."
+        );
+        metrics::describe_gauge!(
+            "oxicloud_thumbnail_cache_entries",
+            "Current entry count in the moka thumbnail cache. Mixes both keyspaces — \
+             content-keyed renders and file-keyed user-attached previews."
+        );
+        metrics::describe_gauge!(
+            "oxicloud_thumbnail_cache_max_size_bytes",
+            "Configured maximum weighted size (bytes) of the moka thumbnail cache. \
+             Ratio to `oxicloud_thumbnail_cache_size_bytes` gives capacity fill."
+        );
+        // Described here rather than in the handler so every thumbnail metric
+        // carries help text from one place; incremented in
+        // `file_handler::get_thumbnail` from the `cache_outcome` scope, which
+        // is where the serving tier is actually known.
+        metrics::describe_counter!(
+            "oxicloud_thumbnail_cache_hits_total",
+            "Thumbnails served from the moka RAM tier. Compare against \
+             `oxicloud_thumbnail_revalidated_total`: a warm single client mostly \
+             revalidates (304) and never reaches this tier, so a low ratio here is \
+             the expected steady state rather than a fault."
+        );
+        metrics::describe_counter!(
+            "oxicloud_thumbnail_cache_disk_hits_total",
+            "Thumbnails served from the on-disk `.blob-cache` tier after a moka miss \
+             — no remote round-trip. Only produced on deployments where a remote \
+             backend sits behind `CachedBlobBackend`."
+        );
+        metrics::describe_counter!(
+            "oxicloud_thumbnail_cache_misses_total",
+            "Thumbnails that required the authoritative backend (local filesystem, or \
+             S3 / Azure on remote deployments). The expensive bucket — a rising rate \
+             against a flat disk-hits rate means the disk tier is undersized or churning."
+        );
+        metrics::describe_counter!(
+            "oxicloud_thumbnail_revalidated_total",
+            "Thumbnail requests answered 304 Not Modified from `If-None-Match`. These \
+             short-circuit ABOVE every cache tier, so they appear in none of the three \
+             counters above — which is why the RAM tier can look unused while serving a \
+             warm client correctly."
+        );
+        tokio::spawn(async move {
+            // Immediate first sample so the first scrape after boot doesn't
+            // publish zero-initialised placeholders — same rationale as the
+            // file-content sampler.
+            this.publish_gauges().await;
+            let mut ticker = tokio::time::interval(Duration::from_secs(30));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await; // consume the immediate-first tick
+            loop {
+                ticker.tick().await;
+                this.publish_gauges().await;
+            }
+        });
+        tracing::info!("📊 ThumbnailService metrics sampler spawned (30s cadence)");
+    }
+
+    /// Push the gauge values for one scrape cycle.
+    ///
+    /// `async` where the file-content equivalent is sync, because it settles
+    /// moka first: a sampler publishing the same lagging counters the
+    /// dashboard used to show would just move the confusion to Prometheus.
+    async fn publish_gauges(&self) {
+        self.cache.run_pending_tasks().await;
+        metrics::gauge!("oxicloud_thumbnail_cache_size_bytes")
+            .set(self.cache.weighted_size() as f64);
+        metrics::gauge!("oxicloud_thumbnail_cache_entries").set(self.cache.entry_count() as f64);
+        metrics::gauge!("oxicloud_thumbnail_cache_max_size_bytes").set(self.max_cache_bytes as f64);
     }
 }
 

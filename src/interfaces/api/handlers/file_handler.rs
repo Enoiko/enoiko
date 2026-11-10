@@ -1942,6 +1942,52 @@ pub async fn get_thumbnail(
         let v = axum::http::HeaderValue::from_static(outcome.as_header());
         response.headers_mut().insert("X-Oxicloud-Cache", v);
     }
+    // Per-tier request counts on /metrics, from the same outcome the header
+    // reports — so a scrape answers "how often is a thumbnail actually served
+    // from RAM" without anyone reading response headers by hand.
+    //
+    // THREE counters, not the usual hits/misses pair, because the outcome enum
+    // distinguishes three tiers and collapsing them loses the distinction that
+    // matters on a remote backend: `HIT-BACKEND` means moka missed but the
+    // local `.blob-cache` answered (no remote round-trip), which is cheap,
+    // while `MISS` means S3/Azure was hit, which is not. A hits/misses pair
+    // would score those identically.
+    //
+    // Unlabelled names rather than one counter with a `tier` label: every
+    // existing counter in this codebase is unlabelled (`grep 'counter!('` —
+    // no label syntax anywhere), and `oxicloud_content_cache_{hits,misses}_total`
+    // is the established shape for this exact concept.
+    //
+    // The fourth counter is the one that would have saved an afternoon
+    // (2026-10-25): the handler answers `If-None-Match` with a 304 BEFORE
+    // consulting any cache tier, so a browser with warm thumbnails never
+    // reaches moka and the RAM tier looks permanently unused. Counting
+    // revalidations alongside the tiers makes that visible instead of
+    // mysterious — a high `revalidated` to low `hits` ratio is the healthy
+    // single-client steady state, not a broken cache.
+    match response.status() {
+        axum::http::StatusCode::NOT_MODIFIED => {
+            metrics::counter!("oxicloud_thumbnail_revalidated_total").increment(1);
+        }
+        // 204 = this file type has no thumbnail at all; no tier was consulted,
+        // so it belongs in none of the buckets.
+        axum::http::StatusCode::NO_CONTENT => {}
+        s if s.is_success() => {
+            use crate::application::ports::file_ports::CacheOutcome;
+            match outcome {
+                CacheOutcome::Hit => {
+                    metrics::counter!("oxicloud_thumbnail_cache_hits_total").increment(1)
+                }
+                CacheOutcome::HitBackend => {
+                    metrics::counter!("oxicloud_thumbnail_cache_disk_hits_total").increment(1)
+                }
+                CacheOutcome::Miss => {
+                    metrics::counter!("oxicloud_thumbnail_cache_misses_total").increment(1)
+                }
+            };
+        }
+        _ => {}
+    }
     response
 }
 
