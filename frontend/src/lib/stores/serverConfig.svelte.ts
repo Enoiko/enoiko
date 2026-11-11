@@ -46,10 +46,16 @@ const DEFAULT_FEATURES: ServerFeatures = {
 	caldav: true,
 	carddav: true,
 	contacts: true,
-	// Placeholder — nothing gates on it yet; the `/calendar` page and
+	// Placeholder — nothing gates on it yet; the `/calendars` page and
 	// `/api/calendars` arrive with PR #853. Defaults true so the feature
-	// shows the moment it exists.
+	// shows the moment it exists (the per-tab `ready` bit in the shell
+	// keeps it grayed until then).
 	calendars: true,
+	// Mail is the other placeholder — defaults OFF server-side and
+	// matches here. When an operator flips `OXICLOUD_ENABLE_MAIL=true`
+	// ahead of a real mail backend, the tab renders grayed via the
+	// shell's `ready` bit.
+	mail: false,
 	nextcloud: false,
 	markdown_collab: false,
 	// Shared-worker bus — on by default (opt-out). The flag gates FE

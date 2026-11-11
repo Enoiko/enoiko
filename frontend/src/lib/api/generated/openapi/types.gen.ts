@@ -2222,6 +2222,17 @@ export type FeaturesDto = {
      */
     faces: boolean;
     /**
+     * Mail browse surface — the `/api/mail` REST API and the SPA's
+     * `/mail` page, whose nav tab is hidden when this is false.
+     *
+     * **PLACEHOLDER**: default `false` until the backend serves
+     * mailboxes. The FE carries a separate per-tab `ready` flag
+     * that gates clickability, so flipping this on without a live
+     * backend just reveals a grayed tab with a "Not available yet"
+     * tooltip. See `FeaturesConfig::enable_mail`.
+     */
+    mail: boolean;
+    /**
      * Collaborative `.md` editing over the message-bus WebSocket
      * (Yjs CRDT). When `false`, the FE hides the "New markdown"
      * menu entry and falls back to the plain `.md` viewer when

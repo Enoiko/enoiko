@@ -17861,6 +17861,7 @@
           "carddav",
           "calendars",
           "contacts",
+          "mail",
           "nextcloud",
           "markdown_collab",
           "shared_worker_bus"
@@ -17889,6 +17890,10 @@
           "faces": {
             "type": "boolean",
             "description": "Face detection + identity clustering (\"People\"). Biometric —\nOFF by default. See `FeaturesConfig::enable_faces`."
+          },
+          "mail": {
+            "type": "boolean",
+            "description": "Mail browse surface — the `/api/mail` REST API and the SPA's\n`/mail` page, whose nav tab is hidden when this is false.\n\n**PLACEHOLDER**: default `false` until the backend serves\nmailboxes. The FE carries a separate per-tab `ready` flag\nthat gates clickability, so flipping this on without a live\nbackend just reveals a grayed tab with a \"Not available yet\"\ntooltip. See `FeaturesConfig::enable_mail`."
           },
           "markdown_collab": {
             "type": "boolean",

@@ -133,6 +133,7 @@ function resetFeatures() {
 		carddav: true,
 		contacts: true,
 		calendars: true,
+		mail: false,
 		nextcloud: false,
 		markdown_collab: false,
 		shared_worker_bus: true
