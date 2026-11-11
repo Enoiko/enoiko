@@ -18,7 +18,7 @@
 	who hovers understands why the click did nothing.
 -->
 <script lang="ts">
-	import { page } from '$app/stores';
+	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import Icon from '$lib/icons/Icon.svelte';
@@ -27,7 +27,7 @@
 	import { APPS, type AppConfig, type AppKey } from '$lib/config/apps';
 	import { currentApp } from '$lib/utils/currentApp';
 
-	const active = $derived(currentApp($page.url.pathname));
+	const active = $derived(currentApp(page.url.pathname));
 
 	// Filter out tabs whose feature flag is off. `enabledFlag: null`
 	// means "always visible" (Files).

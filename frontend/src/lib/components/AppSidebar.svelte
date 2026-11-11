@@ -8,7 +8,7 @@
 	swaps the contents.
 -->
 <script lang="ts">
-	import { page } from '$app/stores';
+	import { page } from '$app/state';
 	import { currentApp } from '$lib/utils/currentApp';
 
 	import FilesNav from './nav/FilesNav.svelte';
@@ -16,7 +16,7 @@
 	import CalendarsNav from './nav/CalendarsNav.svelte';
 	import ContactsNav from './nav/ContactsNav.svelte';
 
-	const app = $derived(currentApp($page.url.pathname));
+	const app = $derived(currentApp(page.url.pathname));
 </script>
 
 {#if app === 'files'}

@@ -25,6 +25,7 @@
 	import { isAtLeastAdmin } from '$lib/utils/roles';
 	import { lazyComponent } from '$lib/composables/lazyComponent.svelte';
 	import DrivePicker from '$lib/components/DrivePicker.svelte';
+	import AppTabs from '$lib/components/AppTabs.svelte';
 	import BrandMark from '$lib/components/BrandMark.svelte';
 	import Banner from '$lib/components/Banner.svelte';
 	import AboutDialog from '$lib/components/AboutDialog.svelte';
@@ -1122,6 +1123,21 @@
 		>
 			<Icon name="bars" />
 		</button>
+
+		<!--
+			App tabs — welded-tabs shell (proposal H in
+			docs/plan/shell-tabbed.md). Hidden on /admin so the admin
+			surface keeps its "Back to OxiCloud" exit flow, and hidden
+			while the mobile search overlay is expanded so the two
+			controls don't compete for horizontal space. The visual
+			weld to the per-app sidebar lands with step 4b, once the
+			sidebar is dispatched by `<AppSidebar />`.
+		-->
+		{#if !isAdminSection}
+			<div class="top-bar-tabs" aria-hidden={searchActive}>
+				<AppTabs />
+			</div>
+		{/if}
 
 		<!--
 			Search surface is gated on `serverConfig.features.search` —

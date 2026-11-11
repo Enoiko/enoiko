@@ -221,7 +221,28 @@
 
     .top-bar--search-active .sidebar-toggle,
     .top-bar--search-active .search-toggle-btn,
-    .top-bar--search-active .user-controls {
+    .top-bar--search-active .user-controls,
+    .top-bar--search-active .top-bar-tabs {
         display: none;
     }
+}
+
+/* App tabs in the top bar (shell-tabbed H). Sits between the
+   sidebar-toggle and the search slot. Uses a horizontal scroll at
+   narrow widths rather than wrapping — the welded-tabs row is a
+   single line by design. */
+.top-bar-tabs {
+    display: flex;
+    align-items: stretch;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    margin-right: var(--space-3);
+    height: 100%;
+    align-self: stretch;
+}
+
+.top-bar-tabs::-webkit-scrollbar {
+    display: none;
 }
