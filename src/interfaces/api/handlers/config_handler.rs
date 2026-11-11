@@ -304,6 +304,15 @@ pub struct FeaturesDto {
     /// this is the browse UI, and a deployment may want either without
     /// the other. See `FeaturesConfig::enable_contacts`.
     pub contacts: bool,
+    /// Mail browse surface — the `/api/mail` REST API and the SPA's
+    /// `/mail` page, whose nav tab is hidden when this is false.
+    ///
+    /// **PLACEHOLDER**: default `false` until the backend serves
+    /// mailboxes. The FE carries a separate per-tab `ready` flag
+    /// that gates clickability, so flipping this on without a live
+    /// backend just reveals a grayed tab with a "Not available yet"
+    /// tooltip. See `FeaturesConfig::enable_mail`.
+    pub mail: bool,
     /// NextCloud compatibility surface (`/index.php`, `/remote.php`,
     /// `/ocs/`, `/status.php`, NC login flow v2, NC trashbin). OFF by
     /// default — opt-in per deployment. See
@@ -444,6 +453,7 @@ pub async fn get_config(State(state): State<Arc<AppState>>) -> Json<ServerConfig
             carddav: f.enable_carddav,
             calendars: f.enable_calendars,
             contacts: f.enable_contacts,
+            mail: f.enable_mail,
             nextcloud: f.enable_nextcloud,
             markdown_collab: f.enable_markdown_collab,
             shared_worker_bus: f.enable_shared_worker_bus,

@@ -2488,6 +2488,22 @@ pub struct FeaturesConfig {
     /// surface. Gating both on one flag would make either choice
     /// impossible.
     pub enable_contacts: bool,
+    /// Mail browse surface — the `/api/mail` REST API and the SPA's
+    /// `/mail` page. Default: `false`.
+    /// Env: `OXICLOUD_ENABLE_MAIL`.
+    ///
+    /// **PLACEHOLDER.** Nothing reads this yet: the backend doesn't
+    /// serve mailboxes and the FE route is a "Coming soon" shell.
+    /// Ships off so operators who haven't wired a mail backend don't
+    /// expose a tab that goes nowhere; a deployment that HAS wired
+    /// mail flips the env on and the SPA's Mail tab goes from hidden
+    /// to clickable once the FE's per-tab `ready` flag is flipped
+    /// alongside the real backend.
+    ///
+    /// Same shape as [`Self::enable_calendars`]: the `enabled` bit is
+    /// the operator switch, and the FE carries a separate `ready`
+    /// bit that governs whether the tab is clickable or grayed.
+    pub enable_mail: bool,
     /// NextCloud compatibility surface (`/index.php`, `/remote.php`,
     /// `/ocs/`, `/status.php`, NC login flow v2, NC trashbin). Default:
     /// false — NC compat ships off because it changes the behaviour of
@@ -3122,7 +3138,8 @@ impl Default for FeaturesConfig {
             enable_carddav: true,          // CardDAV protocol surface
             enable_calendars: true,        // Calendars browse UI (placeholder, see PR #853)
             enable_contacts: true,         // Contacts browse UI + /api/contacts
-            enable_nextcloud: false,       // NextCloud compat — opt-in, off by default
+            enable_mail: false, // Mail browse UI (placeholder, FE tab grayed until backend ships)
+            enable_nextcloud: false, // NextCloud compat — opt-in, off by default
             // Back-compat with pre-multi-drive clients — bare `/webdav/`
             // maps to the caller's default drive; drive listing is
             // reachable at `/webdav/@drive/`.
@@ -4958,6 +4975,11 @@ impl AppConfig {
             && let Ok(parsed) = v.parse::<bool>()
         {
             config.features.enable_calendars = parsed;
+        }
+        if let Ok(v) = env::var("OXICLOUD_ENABLE_MAIL")
+            && let Ok(parsed) = v.parse::<bool>()
+        {
+            config.features.enable_mail = parsed;
         }
         if let Ok(v) = env::var("OXICLOUD_NEXTCLOUD_INSTANCE_ID") {
             let trimmed = v.trim();
