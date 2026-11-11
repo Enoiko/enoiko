@@ -130,7 +130,15 @@
     "shared_with_me": "Shared with me",
     "toggle": "Toggle navigation menu",
     "section_library": "Library",
-    "section_sharing": "Sharing"
+    "section_sharing": "Sharing",
+    "apps": "Apps",
+    "mail": "Mail",
+    "calendars": "Calendars",
+    "contacts": "Contacts",
+    "app_unavailable": "Not available yet",
+    "coming_soon": "Coming soon.",
+    "files_nav_stub": "Files navigation goes here",
+    "contacts_nav_stub": "Contacts navigation goes here"
   },
   "photos": {
     "empty_state": "No photos yet",
