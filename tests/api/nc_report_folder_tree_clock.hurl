@@ -102,10 +102,56 @@ HTTP *
 # ─────────────────────────────────────────────────────────────
 # Step 3 — PROPFIND the folder. This path has always been right;
 #          capture its answer as the reference.
+#
+# `delay` first, and it is load-bearing: ancestor tree clocks are
+# EVENTUALLY consistent. The statement triggers only enqueue into
+# `storage.tree_etag_dirty` and a background job drains it every
+# `OXICLOUD_TREE_ETAG_FLUSH_MS` (default 500) — see
+# `migrations/20260627000000_async_tree_etag_queue.sql`, which states the
+# contract outright: "collection ETags are only compared across
+# successive PROPFIND polls (seconds apart)".
+#
+# Step 1's child create queues a bump of its PARENT, which is this probe
+# folder. Without a settle, the two reads below straddle that pending
+# flush: PROPFIND answers the pre-bump clock and the REPORT the post-bump
+# one, one second apart, and both assertions fail together because the
+# ETag embeds the same seconds. Observed in CI as
+# `Sat, 14 Nov 2026 22:05:04` vs `…:05`, on a branch that changed no
+# server code. It passes whenever the flush lands outside that window —
+# a coin flip, not a contract.
+#
+# 1200ms is 2.4× the default interval, with one row to drain.
+#
+# Two things deliberately NOT done here:
+#
+#   * a ±1s tolerance. The regression this scenario guards is a renderer
+#     falling back to the folder's OWN `modified_at` (the rename instant)
+#     instead of the subtree rollup (the child instant) — and steps 1 and
+#     2 are consecutive requests, so those two instants are the same
+#     second or one apart. A tolerance wide enough to absorb the flake
+#     absorbs the regression too, and the scenario becomes decoration.
+#     The ETag half cannot express a tolerance at all without parsing
+#     `{id[..16]}-{seconds}`, i.e. teaching the test the internals of a
+#     token whose whole point is being opaque.
+#   * retrying the REPORT. The reference is captured BEFORE it, so once
+#     the flush has moved the clock the retries compare against a stale
+#     capture and fail forever — a 20× slower failure, not a fix.
+#
+# The settle also sharpens the scenario. A pedantic correction to the
+# header above while we are here: the rollup is not "when the child
+# landed" — the flusher sets `tree_modified_at = NOW()` at FLUSH time
+# (triggers migration, line 71), so it is the drain instant, which is
+# ≥ the child's. Either way it is distinct from the folder row's own
+# `modified_at` (the rename), which is the only thing the invariant
+# needs. And waiting WIDENS that gap — rollup ≈ rename + 1.2 s — so a
+# renderer that falls back to `modified_at` now diverges by more than a
+# second and fails every run instead of half.
 # ─────────────────────────────────────────────────────────────
 PROPFIND {{base_url}}/remote.php/dav/files/{{username}}/treeclock-probe
 Depth: 0
 Content-Type: application/xml; charset=utf-8
+[Options]
+delay: 1200ms
 [BasicAuth]
 {{nc_username}}: {{nc_password}}
 ```
