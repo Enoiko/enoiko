@@ -393,19 +393,33 @@
 		align-self: stretch;
 	}
 
-	/* A vertical range, stated three ways because engines disagree:
-	   `writing-mode` + `direction: rtl` is the standard one (and puts zero at
-	   the BOTTOM), `slider-vertical` covers older WebKit, `-moz-orient` older
-	   Firefox. Newer engines ignore the legacy pair. */
+	/* A vertical range. `writing-mode` + `direction: rtl` is the standard
+	   spelling, and the `rtl` is what puts zero at the BOTTOM rather than the
+	   top. Universal since 2024; see
+	   https://developer.mozilla.org/docs/Web/CSS/Guides/Writing_modes/Vertical_controls
+
+	   This used to also carry `-webkit-appearance: slider-vertical` for older
+	   WebKit and `-moz-orient: vertical` for older Firefox. Both are gone
+	   because neither did anything here any more, and the first was actively
+	   noisy — Chrome reports it as a deprecation
+	   (`CSSValueAppearanceSliderVertical`) on every page load that mounts this
+	   panel. Measured on Chromium 148 under an identical `height`: the
+	   standard pair renders the input 16px wide (vertical), while
+	   `slider-vertical` left it 129px wide (horizontal), i.e. the legacy value
+	   is already inert in current Chrome. Dropping the prefix would not have
+	   helped — Chrome keys the deprecation on the VALUE, so a plain
+	   `appearance: slider-vertical` warns identically, and because the two are
+	   aliases the prefixed line was silently overriding the `appearance: auto`
+	   that sat beside it. `-moz-orient` never applied either: old Firefox
+	   wanted the `orient="vertical"` attribute on the element, not CSS.
+
+	   The cost is pre-2024 Safari / Chrome, where `slider-vertical` still
+	   works and this now renders horizontal. Deliberate: re-adding it brings
+	   the console warning back for every current browser to buy a vertical
+	   slider on browsers two years out of date. */
 	.player-volume input[type='range'] {
 		writing-mode: vertical-lr;
 		direction: rtl;
-		/* `appearance` is here only to satisfy the compatibility diagnostic
-		   that wants a standard property beside the prefixed one; `auto` is a
-		   range input's initial value, so it changes nothing. */
-		appearance: auto;
-		-webkit-appearance: slider-vertical;
-		-moz-orient: vertical;
 		width: 6px;
 		flex: 1;
 		min-height: 0;
