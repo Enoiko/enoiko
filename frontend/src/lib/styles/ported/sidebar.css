@@ -304,6 +304,91 @@
     width: auto;
 }
 
+/* ─── Top-level accordion sections ───────────────────────────────────
+   Five sections (Files, Media, Music, Calendars, Contacts). The one
+   expanded section's body is revealed; all others collapse to just
+   their header row. The exclusivity is enforced by the store
+   (`$lib/stores/sidebarAccordion.svelte.ts`); CSS only paints it.
+   The header is a `.nav-item` (for sections with children, it's a
+   <button>; for leaf sections, an <a>), so hover / active / icon-
+   colour rules all apply uniformly. The chevron is a plain Icon the
+   component swaps between `chevron-right` and `chevron-down` based
+   on the `--expanded` state class — CSS leaves the glyph alone and
+   just styles its placement. */
+.sidebar-section {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-0-5);
+}
+
+/* The chevron auto-flows to the trailing edge of the header button.
+   `.nav-item` is flex with `gap`; the first children (icon + label)
+   are intrinsic width, and `margin-inline-start: auto` on the chevron
+   pushes it to the opposite edge. Works in LTR and RTL without a
+   separate `[dir="rtl"]` rule because logical properties handle it. */
+.sidebar-section__header .sidebar-section__chevron {
+    margin-inline-start: auto;
+    font-size: var(--text-xs);
+    opacity: 0.6;
+}
+
+.sidebar-section__header[aria-expanded="true"] .sidebar-section__chevron {
+    opacity: 1;
+}
+
+/* Section body — the nested groups revealed under an expanded
+   header. CSS-only reveal: `display: none` when the section isn't
+   expanded, `display: flex` when it is. No height animation by
+   default (jump-cut is cheaper and avoids layout thrash during
+   sidebar resizing); operators who want the slide can opt in via
+   `prefers-reduced-motion: no-preference` + transition below. */
+.sidebar-section__body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-0-5);
+    padding-inline-start: var(--space-2);
+}
+
+/* Hide the body when the section isn't expanded. Use `.sidebar-section`
+   rather than the header's `aria-expanded` so leaf sections (which
+   have no body) stay unaffected — they never have a body element to
+   hide. */
+.sidebar-section:not(.sidebar-section--expanded) .sidebar-section__body {
+    display: none;
+}
+
+/* Optional smooth reveal for operators who haven't opted out of
+   motion. `max-height: 100vh` is a standard trick to animate height
+   without knowing the content size. The reveal is deliberately
+   short (160ms) so the sidebar doesn't feel laggy during rapid
+   section-switching. Reduced-motion short-circuits to the default
+   jump-cut above. */
+@media (prefers-reduced-motion: no-preference) {
+    .sidebar-section__body {
+        overflow: hidden;
+        max-height: 100vh;
+        transition: max-height 160ms ease, opacity 120ms ease;
+    }
+    .sidebar-section:not(.sidebar-section--expanded) .sidebar-section__body {
+        display: flex;
+        max-height: 0;
+        opacity: 0;
+        pointer-events: none;
+    }
+}
+
+/* Collapsed-sidebar mode hides every label (including the chevron)
+   so the rail shows only the section icon. Matches the existing
+   `.sidebar--collapsed .nav-group__label` rule. */
+.sidebar--collapsed .sidebar-section__chevron,
+.sidebar--collapsed .sidebar-section__label {
+    display: none;
+}
+
+.sidebar--collapsed .sidebar-section__body {
+    display: none;
+}
+
 .nav-group__label {
     padding: var(--space-3) var(--space-3-5) var(--space-1);
     font-size: var(--text-xs);
@@ -425,10 +510,6 @@
 .nav-item[data-section="favorites"] .oxi-icon {
     color: var(--color-cal-3);
 } /* Favorites - gold */
-.nav-item[data-section="calendar"] i,
-.nav-item[data-section="calendar"] .oxi-icon {
-    color: var(--color-cal-5);
-} /* Calendar - green */
 .nav-item[data-section="photos"] i,
 .nav-item[data-section="photos"] .oxi-icon {
     color: var(--color-cal-10);
@@ -437,6 +518,16 @@
 .nav-item[data-section="music"] .oxi-icon {
     color: var(--color-cal-9);
 } /* Music - purple */
+/* Calendars - pink-purple (cal-11). Previously rejected for the Changes
+   slot because it would stack visually near Photos' magenta (cal-10);
+   in the top-level accordion Media and Calendars are separated by Music
+   (cal-9 purple), so the pair is read as a three-step gradient rather
+   than two pinks side-by-side. Also replaces the stale singular
+   `data-section="calendar"` rule that no sidebar entry set. */
+.nav-item[data-section="calendars"] i,
+.nav-item[data-section="calendars"] .oxi-icon {
+    color: var(--color-cal-11);
+} /* Calendars - pink-purple */
 .nav-item[data-section="contacts"] i,
 .nav-item[data-section="contacts"] .oxi-icon {
     color: var(--color-cal-5);

@@ -32,7 +32,7 @@
 	import type { FileItem, FolderItem, ItemType } from '$lib/api/types';
 	import { isAtLeastAdmin } from '$lib/utils/roles';
 	import { lazyComponent } from '$lib/composables/lazyComponent.svelte';
-	import DrivePicker from '$lib/components/DrivePicker.svelte';
+	import AppSidebarNav from '$lib/components/AppSidebarNav.svelte';
 	import BrandMark from '$lib/components/BrandMark.svelte';
 	import Banner from '$lib/components/Banner.svelte';
 	import AboutDialog from '$lib/components/AboutDialog.svelte';
@@ -93,175 +93,6 @@
 		/** Indents the rows one step so they read as children of the header. */
 		nested?: boolean;
 	}
-
-	// `$derived.by` so feature-flag gating drops entries when a feature is
-	// disabled server-side. Mirrors the ADMIN_LINKS pattern below: the
-	// backend's `/api/{photos,music,trash,shares,search}/*` routes are
-	// also gated on these flags, so hiding the sidebar link keeps the
-	// SPA consistent with what the backend serves — a stale link would
-	// land on a 404. See `$lib/stores/serverConfig.svelte.ts` and
-	// `src/common/di.rs` for the server-side side of each gate.
-	const NAV_GROUPS = $derived.by<NavGroup[]>(() => {
-		const library: NavLink[] = [
-			{ href: '/recent', label: t('nav.recent', 'Recent'), icon: 'clock', section: 'recent' }
-		];
-		// Immediately after Recent, and a sibling of it rather than a tab on
-		// it: `/recent` is the viewer's own access log, this is shared
-		// provenance across everyone who can reach the file. See
-		// `docs/plan/recently-modified.md` §6 for why they are not one page
-		// with two filters.
-		//
-		// "Changes", not "Recent changes": two adjacent entries both opening
-		// with "Recent" read as two filters over one dataset, which is the
-		// exact misreading the separate entry exists to avoid. The label now
-		// matches the route, and the icons differ (clock vs pen).
-		if (serverConfig.features.recent_changes) {
-			library.push({
-				href: '/changes',
-				label: t('nav.changes', 'Changes'),
-				icon: 'pen',
-				section: 'changes'
-			});
-		}
-		library.push({
-			href: '/favorites',
-			label: t('nav.favorites', 'Favorites'),
-			icon: 'star',
-			section: 'favorites'
-		});
-		if (serverConfig.features.photos) {
-			library.push({
-				href: '/photos',
-				label: t('nav.photos', 'Media'),
-				icon: 'images',
-				section: 'photos'
-			});
-		}
-		if (serverConfig.features.music) {
-			library.push({
-				href: '/music',
-				label: t('nav.music', 'Music'),
-				icon: 'music',
-				section: 'music'
-			});
-		}
-		// `features.calendars`, NOT `features.caldav`: that flag governs the
-		// CalDAV sync endpoint, this one governs `/api/calendars` + this
-		// page, and a deployment may want either without the other.
-		if (serverConfig.features.calendars) {
-			library.push({
-				href: '/calendars',
-				label: t('nav.calendars', 'Calendars'),
-				icon: 'calendar',
-				section: 'calendars'
-			});
-		}
-
-		const sharing: NavLink[] = [];
-		if (serverConfig.features.sharing) {
-			sharing.push(
-				{
-					href: '/shared',
-					label: t('nav.shared', 'My shares'),
-					icon: 'oxiexport',
-					section: 'shared'
-				},
-				{
-					href: '/shared-with-me',
-					label: t('nav.shared_with_me', 'Shared with me'),
-					icon: 'oxiimport',
-					section: 'shared-with-me'
-				}
-			);
-		}
-		// `features.contacts`, NOT `features.carddav`: that flag governs the
-		// DAV sync endpoint, this one governs `/api/contacts` + this page,
-		// and a deployment may want either without the other.
-		if (serverConfig.features.contacts) {
-			sharing.push({
-				href: '/contacts',
-				label: t('nav.contacts', 'Contacts'),
-				icon: 'id-card',
-				section: 'contacts'
-			});
-		}
-
-		const groups: NavGroup[] = [
-			{
-				label: null,
-				links: [
-					{ href: '/files', label: t('nav.files', 'Files'), icon: 'folder', section: 'files' }
-				]
-			},
-			{ label: t('nav.section_library', 'Library'), nested: true, links: library }
-		];
-		// Pushed unconditionally — the `filter` at the end of this block is
-		// what drops it when `features.sharing` and `features.contacts` are
-		// both off. This used to carry its own `if (sharing.length > 0)`
-		// guard, which made the emptiness rule exist in two places: here
-		// by hand, and there structurally. One enforcement point means a
-		// new group cannot forget it, and it keeps the filter load-bearing
-		// rather than belt-and-braces that no test can reach.
-		groups.push({
-			label: t('nav.section_sharing', 'Sharing'),
-			nested: true,
-			links: sharing
-		});
-		// ── TO THE /calendar IMPLEMENTER (PR #853) ───────────────────────
-		// `serverConfig.features.calendars` already exists end to end —
-		// `OXICLOUD_ENABLE_CALENDARS` → `FeaturesConfig::enable_calendars`
-		// → `/api/config.features.calendars` → the generated SDK type.
-		// It was added ahead of the feature so nothing about the flag has
-		// to be invented while landing the page. Add the nav entry here,
-		// gated the same way its neighbours are:
-		//
-		//   if (serverConfig.features.calendars) {
-		//     groups.push({
-		//       href: '/calendars',
-		//       label: t('nav.calendars', 'Calendars'),
-		//       icon: 'calendar',
-		//       section: 'calendars'
-		//     });
-		//   }
-		//
-		// ⚠ PLURAL route, to match `/contacts` and `/photos` above, the
-		// `features.calendars` flag and the `/api/calendars` REST surface.
-		// PR #853 as currently written is split on this — its API is
-		// `/api/calendars` but its page is `/calendar`. Settle it one way
-		// when landing; this file's convention is that `section` equals
-		// the last path segment, which the `appshell-nav-${section}-link`
-		// test id depends on.
-		//
-		// Two things to do with it beyond this block: gate the
-		// `/api/calendars` router in `routes.rs` on
-		// `features.enable_calendars` (mirror the `/api/contacts` gate
-		// above it) so non-SPA clients get a 404 rather than a surface
-		// the SPA merely hides, and add the hide/show pins to
-		// `AppShell.test.ts` next to the contacts ones. Gate on
-		// `calendars`, NOT `caldav` — that is the sync protocol.
-		// https://github.com/AtalayaLabs/OxiCloud/pull/853
-		if (serverConfig.features.trash) {
-			groups.push({
-				label: null,
-				links: [{ href: '/trash', label: t('nav.trash', 'Trash'), icon: 'trash', section: 'trash' }]
-			});
-		}
-		// Drop any group whose every link was feature-flagged away. ONE
-		// enforcement point, so a group added later cannot forget it —
-		// `Sharing` carried its own guard until this replaced it.
-		//
-		// This is not cosmetic. The render keys the group list on
-		// `group.links[0].href`, so an empty group makes `links[0]`
-		// undefined and that dereference a TypeError — which takes the
-		// whole sidebar down on every page, not just the affected
-		// section. `Sharing` empties for real whenever `features.sharing`
-		// and `features.contacts` are both off; `Library` survives only
-		// because `/recent` and `/favorites` are unconditional while
-		// Photos and Music are flagged, which is luck rather than design
-		// and stops being true the day either gets a flag (see the
-		// `features.calendars` note above for how often that happens).
-		return groups.filter((g) => g.links.length > 0);
-	});
 
 	// Admin sidebar — populated when the URL is under /admin. The
 	// admin +page.svelte used to render its own horizontal tab
@@ -425,8 +256,11 @@
 	// startsWith so a trailing slash / query params / hash don't
 	// desync. Root `/admin` counts too (dashboard).
 	const isAdminSection = $derived(appPath(page.url.pathname).startsWith('/admin'));
+	// Non-admin renders through `AppSidebarNav` (accordion), so `navGroups`
+	// is only populated in admin mode — the admin loop below iterates
+	// this flat single-group shape.
 	const navGroups: NavGroup[] = $derived(
-		isAdminSection ? [{ label: null, links: ADMIN_LINKS }] : NAV_GROUPS
+		isAdminSection ? [{ label: null, links: ADMIN_LINKS }] : []
 	);
 
 	function active(href: string): boolean {
@@ -490,12 +324,6 @@
 	// i.e. when the account has more than one drive — with a single drive
 	// there is nowhere else to drop.
 	//
-	// Shares `sidebarDrop` with the nav-link targets so exactly one thing in
-	// the sidebar is ever armed; drives key on their id, which cannot
-	// collide with an href. The store, not a local, because `/files` reads
-	// it too — see its doc comment.
-	const driveDropId = $derived(sidebarDrop.key);
-
 	/**
 	 * Folder currently being browsed, from `/files/<…>/<leaf>` — the last
 	 * segment, since the route is `[...path]`. `null` anywhere else.
@@ -1161,54 +989,55 @@
 				<Icon name="arrow-left" />
 				<span>{t('nav.back_to_app', 'Back to OxiCloud')}</span>
 			</a>
-		{/if}
-		<!--
-		  Sidebar links come from data-driven arrays (NAV_GROUPS,
-		  ADMIN_LINKS), so hrefs are runtime strings rather than
-		  compile-time-known route keys. `navHref()` internally
-		  routes them through `resolve()`, but ESLint's static
-		  check can't see through the wrapper. Disabling the
-		  rule here rather than sprinkling per-line directives.
-		-->
-		<!-- eslint-disable svelte/no-navigation-without-resolve -->
-		{#each navGroups as group, i (group.links[0].href)}
-			{#if i > 0}<hr class="sidebar-divider" />{/if}
-			<div class="nav-group" class:nav-group--nested={group.nested}>
-				{#if group.label}
-					<div class="nav-group__label">{group.label}</div>
-				{/if}
-				{#each group.links as link (link.href)}
-					{@const isDropTarget =
-						!isAdminSection && (link.href === '/favorites' || link.href === '/trash')}
-					<a
-						class="nav-item"
-						class:active={activeLink(link.href)}
-						class:nav-item--drop-target={isDropTarget && sidebarDrop.key === link.href}
-						href={navHref(link.href)}
-						data-section={link.section}
-						data-testid={`appshell-nav-${link.section}-link`}
-						title={sidebarCollapsed ? link.label : undefined}
-						onclick={() => (sidebarOpen = false)}
-						ondragover={isDropTarget ? (e) => sidebarOnDragOver(e, link.href) : undefined}
-						ondragleave={isDropTarget ? () => sidebarOnDragLeave(link.href) : undefined}
-						ondrop={isDropTarget ? (e) => void sidebarOnDrop(e, link.href) : undefined}
-					>
-						<Icon name={link.icon} />
-						<span>{link.label}</span>
-					</a>
-					{#if !isAdminSection && link.href === '/files' && !session.isExternalUser}
-						<DrivePicker
-							onnavigate={() => (sidebarOpen = false)}
-							dropTargetId={driveDropId}
-							ondragoverDrive={driveOnDragOver}
-							ondragleaveDrive={driveOnDragLeave}
-							onDropIntoDrive={(e, d) => void driveOnDrop(e, d)}
-						/>
+			<!--
+			  Admin sidebar links are a flat list via ADMIN_LINKS; `navGroups`
+			  wraps them in a single group with no label. Kept inline (not
+			  extracted into AppSidebarNav) because admin has no accordion:
+			  every row is always visible, no feature-flag section split.
+			-->
+			<!-- eslint-disable svelte/no-navigation-without-resolve -->
+			{#each navGroups as group, i (group.links[0].href)}
+				{#if i > 0}<hr class="sidebar-divider" />{/if}
+				<div class="nav-group" class:nav-group--nested={group.nested}>
+					{#if group.label}
+						<div class="nav-group__label">{group.label}</div>
 					{/if}
-				{/each}
-			</div>
-		{/each}
-		<!-- eslint-enable svelte/no-navigation-without-resolve -->
+					{#each group.links as link (link.href)}
+						<a
+							class="nav-item"
+							class:active={activeLink(link.href)}
+							href={navHref(link.href)}
+							data-section={link.section}
+							data-testid={`appshell-nav-${link.section}-link`}
+							title={sidebarCollapsed ? link.label : undefined}
+							onclick={() => (sidebarOpen = false)}
+						>
+							<Icon name={link.icon} />
+							<span>{link.label}</span>
+						</a>
+					{/each}
+				</div>
+			{/each}
+			<!-- eslint-enable svelte/no-navigation-without-resolve -->
+		{:else}
+			<!--
+			  Non-admin sidebar — top-level accordion with exactly one
+			  expanded section at a time. All feature-flag gating,
+			  drive-picker injection, drag-drop wiring and route-sync
+			  live in the component (see docs/plan/sidebar-accordion.md).
+			-->
+			<AppSidebarNav
+				{sidebarCollapsed}
+				isExternalUser={session.isExternalUser}
+				onnavigate={() => (sidebarOpen = false)}
+				{sidebarOnDragOver}
+				{sidebarOnDragLeave}
+				{sidebarOnDrop}
+				{driveOnDragOver}
+				{driveOnDragLeave}
+				{driveOnDrop}
+			/>
+		{/if}
 	</nav>
 
 	{#if page.url.pathname.startsWith('/admin') && serverConfig.loaded && serverConfig.version}

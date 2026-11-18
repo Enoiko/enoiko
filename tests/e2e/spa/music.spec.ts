@@ -212,6 +212,11 @@ test('add an audio track and drive the player', async ({ page }) => {
   // unmount the <audio> element and cut the track off. Navigate away and it
   // must still be there, still playing, still reachable.
   await page.keyboard.press('Escape');
+  // Sidebar is an accordion since docs/plan/sidebar-accordion.md — the
+  // /music route expanded the Music section, so the Files body (where
+  // `appshell-nav-files-link` lives) is collapsed. Expand Files first,
+  // then click its link.
+  await page.getByTestId('appshell-nav-files-section-toggle').click();
   await page.getByTestId('appshell-nav-files-link').click();
   await expect(page).toHaveURL(/\/files/);
   await expect(trigger).toBeVisible();
