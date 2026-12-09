@@ -85,20 +85,26 @@ fn files_exists_sql(level: RefLevel, outer_hash_expr: &str) -> Option<String> {
 /// listing the chunk before comparing — a heavily-deduplicated chunk is
 /// exactly the case where that is most expensive and least necessary.
 ///
-/// Array containment is what reaches the index: `scalar = ANY(array)`
-/// CANNOT use a GIN index, so it scans `storage.chunk_manifests` whatever
-/// indexes exist. `idx_chunk_manifests_chunk_hashes_gin`
-/// (`20260628000000_delta_upload_gin_index`) was created for `@>`, and its
-/// own comment says so. Do not "simplify" this back to `= ANY`: the answer
-/// is identical, so every test here still passes, and the only thing lost
-/// is the index — which is the whole point of the override.
+/// **`@>` does NOT help here, and that is measured rather than assumed.**
+/// The counting fragment below gets a Bitmap Heap Scan from
+/// `idx_chunk_manifests_chunk_hashes_gin`; this one does not, whichever
+/// operator it uses. Under `EXISTS` the planner discounts the cost by the
+/// early exit it expects, so the GIN scan's startup cost never pays off
+/// against a sequential scan it believes will stop at the first row — it
+/// chooses `Seq Scan` either way. Rewriting `= ANY` to `@>` therefore only
+/// makes each row dearer to evaluate: on 50k manifests, absent chunk,
+/// 5.884 ms became 7.618 ms
+/// (`scripts/helpers/bench-chunk-ref-fragments.sql`).
+///
+/// So this keeps `= ANY` deliberately. Do not "fix" it for consistency with
+/// the counting fragment — that rewrite was tried, measured and reverted.
 fn chunks_exists_sql(level: RefLevel, outer_hash_expr: &str) -> Option<String> {
     match level {
         RefLevel::Chunk => {
             let m = MANIFEST_ALIAS;
             Some(format!(
                 "EXISTS (SELECT 1 FROM storage.chunk_manifests {m} \
-                 WHERE {m}.chunk_hashes @> ARRAY[({outer_hash_expr})::text])"
+                 WHERE {outer_hash_expr} = ANY({m}.chunk_hashes))"
             ))
         }
         RefLevel::Manifest => None,
@@ -592,48 +598,50 @@ mod tests {
         assert!(expr.contains('+'), "both terms must be summed: {expr}");
     }
 
-    /// Both chunk-level fragments must use array containment, and this pins
-    /// the reason rather than the spelling.
+    /// The two chunk fragments use DIFFERENT operators, on purpose, and the
+    /// difference is the thing worth pinning.
     ///
-    /// `scalar = ANY(array)` CANNOT use a GIN index — only the containment
-    /// operators can — so that form scans every manifest row. The counting
-    /// fragment was rewritten to `@>` in 6f6c14c1, which left
-    /// `chunks_exists_sql` on `= ANY`: the hotter of the two, since it sits
-    /// in `dedup_gc`'s phase-2 reap guard and is evaluated per candidate
-    /// blob row, and the worst case is a heavily-deduplicated chunk — the
-    /// one cited by the most manifests. The index it needs is
+    /// `scalar = ANY(array)` can never use a GIN index. That made `@>` an
+    /// obvious win for the COUNTING fragment — 6.055 ms to 1.030 ms on 50k
+    /// manifests, `Seq Scan` to `Bitmap Heap Scan` on
     /// `idx_chunk_manifests_chunk_hashes_gin`
-    /// (`20260628000000_delta_upload_gin_index`), whose own comment already
-    /// documents `@>` as the form it was built for.
+    /// (`20260628000000_delta_upload_gin_index`), which is what 6f6c14c1
+    /// did.
     ///
-    /// Asserting the ABSENCE of `= ANY` is the load-bearing half: a revert
-    /// to it still contains `chunk_hashes`, still correlates on the outer
-    /// row, and still returns the right answer — it is only slow, which no
-    /// other test in this file can see.
+    /// The same rewrite on the EXISTENCE fragment was tried here and
+    /// REVERTED, because the operator was never the only obstacle. Under
+    /// `EXISTS` the planner discounts cost by the early exit it expects, so
+    /// the GIN scan's startup never pays off and it picks `Seq Scan`
+    /// whichever operator is used — leaving `@>` merely dearer per row:
+    /// 5.884 ms became 7.618 ms. Measured with
+    /// `scripts/helpers/bench-chunk-ref-fragments.sql`.
+    ///
+    /// So this asserts `@>` on one and `= ANY` on the other. Pinning the
+    /// `= ANY` looks backwards until you notice what it defends: a tidying
+    /// pass that makes the two fragments "consistent" is a 1.3× slowdown on
+    /// the reap guard, and every other test in this file passes through it.
     #[test]
-    fn chunk_fragments_use_the_gin_indexable_containment_form() {
-        for (what, expr) in [
-            ("count", chunks_ref_sql(RefLevel::Chunk, "b.hash")),
-            ("exists", chunks_exists_sql(RefLevel::Chunk, "b.hash")),
-        ] {
-            let expr = expr.unwrap_or_else(|| panic!("chunk level must emit a {what} fragment"));
-            assert!(
-                expr.contains("@>"),
-                "{what}: must use array containment so the GIN index applies: {expr}"
-            );
-            assert!(
-                !expr.contains("= ANY("),
-                "{what}: `= ANY` cannot use the GIN index on chunk_hashes: {expr}"
-            );
-            // Parenthesised before the cast: the fragment interpolates an
-            // arbitrary caller-supplied SQL expression, and `::` binds
-            // tighter than most operators — so a compound `a || b` would
-            // cast only `b`.
-            assert!(
-                expr.contains("ARRAY[(b.hash)::text]"),
-                "{what}: the cast must apply to the whole outer expression: {expr}"
-            );
-        }
+    fn chunk_fragments_keep_the_operator_each_one_measured_faster_with() {
+        let count = chunks_ref_sql(RefLevel::Chunk, "b.hash").expect("count fragment");
+        assert!(
+            count.contains("@>") && !count.contains("= ANY("),
+            "the counting fragment must keep the GIN-indexable form: {count}"
+        );
+        // Parenthesised before the cast: the fragment interpolates an
+        // arbitrary caller-supplied SQL expression, and `::` binds tighter
+        // than most operators — so a compound `a || b` would cast only `b`.
+        assert!(
+            count.contains("ARRAY[(b.hash)::text]"),
+            "the cast must apply to the whole outer expression: {count}"
+        );
+
+        let exists = chunks_exists_sql(RefLevel::Chunk, "b.hash").expect("exists fragment");
+        assert!(
+            exists.contains("= ANY(") && !exists.contains("@>"),
+            "the exists fragment must keep `= ANY`: `@>` does not reach the \
+             index under EXISTS and measured 1.3× SLOWER. See the fn's doc \
+             comment before changing this: {exists}"
+        );
     }
 
     /// Only `storage.files` references a manifest, so the manifest-level
