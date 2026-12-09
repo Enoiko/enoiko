@@ -571,11 +571,55 @@ mod tests {
             "legacy term must keep the CDC guard: {expr}"
         );
         assert!(
-            expr.contains("cnt_m.chunk_hashes @> ARRAY[b.hash::text]"),
-            "chunk term missing: {expr}"
+            expr.contains("cnt_m.chunk_hashes @> ARRAY[(b.hash)::text]"),
+            "chunk term must use the INDEXABLE containment form, not `= ANY`: {expr}"
         );
         assert!(expr.contains("b.hash"), "must correlate on the outer row");
         assert!(expr.contains('+'), "both terms must be summed: {expr}");
+    }
+
+    /// Both chunk-level fragments must use array containment, and this pins
+    /// the reason rather than the spelling.
+    ///
+    /// `scalar = ANY(array)` CANNOT use a GIN index — only the containment
+    /// operators can — so that form scans every manifest row. The counting
+    /// fragment was rewritten to `@>` in 6f6c14c1, which left
+    /// `chunks_exists_sql` on `= ANY`: the hotter of the two, since it sits
+    /// in `dedup_gc`'s phase-2 reap guard and is evaluated per candidate
+    /// blob row, and the worst case is a heavily-deduplicated chunk — the
+    /// one cited by the most manifests. The index it needs is
+    /// `idx_chunk_manifests_chunk_hashes_gin`
+    /// (`20260628000000_delta_upload_gin_index`), whose own comment already
+    /// documents `@>` as the form it was built for.
+    ///
+    /// Asserting the ABSENCE of `= ANY` is the load-bearing half: a revert
+    /// to it still contains `chunk_hashes`, still correlates on the outer
+    /// row, and still returns the right answer — it is only slow, which no
+    /// other test in this file can see.
+    #[test]
+    fn chunk_fragments_use_the_gin_indexable_containment_form() {
+        for (what, expr) in [
+            ("count", chunks_ref_sql(RefLevel::Chunk, "b.hash")),
+            ("exists", chunks_exists_sql(RefLevel::Chunk, "b.hash")),
+        ] {
+            let expr = expr.unwrap_or_else(|| panic!("chunk level must emit a {what} fragment"));
+            assert!(
+                expr.contains("@>"),
+                "{what}: must use array containment so the GIN index applies: {expr}"
+            );
+            assert!(
+                !expr.contains("= ANY("),
+                "{what}: `= ANY` cannot use the GIN index on chunk_hashes: {expr}"
+            );
+            // Parenthesised before the cast: the fragment interpolates an
+            // arbitrary caller-supplied SQL expression, and `::` binds
+            // tighter than most operators — so a compound `a || b` would
+            // cast only `b`.
+            assert!(
+                expr.contains("ARRAY[(b.hash)::text]"),
+                "{what}: the cast must apply to the whole outer expression: {expr}"
+            );
+        }
     }
 
     /// Only `storage.files` references a manifest, so the manifest-level
@@ -628,5 +672,140 @@ mod tests {
     fn empty_registry_yields_zero_literal() {
         let r = BlobReferenceRegistry::new();
         assert_eq!(r.ref_count_expr(RefLevel::Manifest, "m.file_hash"), "0");
+    }
+}
+
+/// The chunk fragments, evaluated against a real database.
+///
+/// **Why this exists, when the unit tests above already pin the SQL text.**
+/// Those are approval tests: whoever changes the fragment updates the
+/// expected string in the same commit, so they RECORD a rewrite rather than
+/// verify it. 6f6c14c1 is the worked example — it rewrote the counting
+/// fragment from `= ANY` to `@>` and updated three string pins, none of
+/// which could have told anyone whether the two forms return the same
+/// answer. These tests can, because they run both fragments against seeded
+/// manifests and assert the values.
+///
+/// That matters more here than almost anywhere: the exists fragment is
+/// `dedup_gc`'s phase-2 reap guard, so a fragment that wrongly answers "not
+/// referenced" deletes bytes that a live file still cites. Ref-counting is
+/// load-bearing, not decoration — see AGENTS.md § Design axes.
+///
+/// Run with `--features integration_tests` against the test database on
+/// 5433 (`just test-integration`).
+#[cfg(feature = "integration_tests")]
+// `dead_code` for the usual reason (AGENTS.md § DB integration tests), and
+// `unused_imports` for a sharper one: every consumer of `super::*` and
+// `Uuid` here lives INSIDE the `#[tokio::test]` fn, which is `cfg(test)`-
+// only. The sibling modules in `blob_handler.rs` escape this because their
+// fixture helpers are plain `async fn`s that use the same imports and so
+// survive the non-test build; this module has no such helper.
+#[allow(dead_code, unused_imports)]
+mod chunk_fragment_semantics_integration_tests {
+    use super::*;
+    use crate::integration_test_support::{ensure_clean_test_db, test_db_url};
+    use sqlx::PgPool;
+    use sqlx::postgres::PgPoolOptions;
+    use uuid::Uuid;
+
+    async fn test_pool() -> PgPool {
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&test_db_url())
+            .await
+            .expect("connect to the test database on 5433");
+        ensure_clean_test_db(&pool).await;
+        pool
+    }
+
+    /// Both fragments answer identically whether a chunk is cited, and the
+    /// duplicate case is the interesting one.
+    ///
+    /// A manifest may cite the SAME chunk twice (a file with two identical
+    /// chunks), and both forms are evaluated per manifest ROW — `COUNT(*)`
+    /// over `chunk_manifests`, not over array elements — so such a manifest
+    /// contributes exactly 1, not 2. That equivalence is what makes the
+    /// `= ANY` → `@>` rewrite safe, and nothing else asserts it: swap the
+    /// counting fragment for `COUNT(*) FROM unnest(chunk_hashes)` and every
+    /// string pin in this file still passes while every deduplicated blob's
+    /// refcount silently doubles.
+    ///
+    /// Keys are per-run UUIDs because the integration suite shares one
+    /// database across concurrent test binaries — a fixture keyed on a
+    /// fixed hash would collide with a sibling's rows.
+    #[tokio::test]
+    async fn containment_and_any_agree_including_the_duplicate_citation() {
+        let pool = test_pool().await;
+
+        let run = Uuid::new_v4().simple().to_string();
+        let file_hash = format!("frag-file-{run}");
+        let twice = format!("frag-chunk-twice-{run}");
+        let once = format!("frag-chunk-once-{run}");
+        let absent = format!("frag-chunk-absent-{run}");
+
+        // Seed idempotently: cleanup at the end does not run when an
+        // assertion fails, so a leaked fixture must not break the next run.
+        sqlx::query("DELETE FROM storage.chunk_manifests WHERE file_hash = $1")
+            .bind(&file_hash)
+            .execute(&pool)
+            .await
+            .expect("clear any leaked fixture");
+        sqlx::query(
+            "INSERT INTO storage.chunk_manifests
+                 (file_hash, chunk_hashes, chunk_sizes, total_size,
+                  chunk_count, content_type, ref_count, referenced_at)
+             VALUES ($1, $2, $3, 3, 3, 'application/octet-stream', 0, now())",
+        )
+        .bind(&file_hash)
+        .bind(vec![twice.clone(), twice.clone(), once.clone()])
+        .bind(vec![1i64, 1, 1])
+        .execute(&pool)
+        .await
+        .expect("seed a manifest citing one chunk twice");
+
+        let exists_sql =
+            chunks_exists_sql(RefLevel::Chunk, "$1").expect("chunk level emits an exists fragment");
+        let count_sql =
+            chunks_ref_sql(RefLevel::Chunk, "$1").expect("chunk level emits a count fragment");
+
+        for (chunk, want_exists, want_count) in
+            [(&twice, true, 1i64), (&once, true, 1), (&absent, false, 0)]
+        {
+            let got_exists: bool = sqlx::query_scalar(&format!("SELECT {exists_sql}"))
+                .bind(chunk)
+                .fetch_one(&pool)
+                .await
+                .unwrap_or_else(|e| panic!("exists fragment failed for {chunk}: {e}"));
+            assert_eq!(
+                got_exists, want_exists,
+                "exists fragment disagrees for {chunk}"
+            );
+
+            let got_count: i64 = sqlx::query_scalar(&format!("SELECT {count_sql}"))
+                .bind(chunk)
+                .fetch_one(&pool)
+                .await
+                .unwrap_or_else(|e| panic!("count fragment failed for {chunk}: {e}"));
+            assert_eq!(
+                got_count, want_count,
+                "count fragment disagrees for {chunk} — a chunk cited twice by ONE \
+                 manifest must still count once"
+            );
+
+            // The two must never diverge: the exists fragment overrides the
+            // trait default precisely so it is NOT `count > 0`, which is
+            // exactly how the two could drift apart unnoticed.
+            assert_eq!(
+                got_exists,
+                got_count > 0,
+                "exists and count disagree for {chunk}"
+            );
+        }
+
+        sqlx::query("DELETE FROM storage.chunk_manifests WHERE file_hash = $1")
+            .bind(&file_hash)
+            .execute(&pool)
+            .await
+            .expect("teardown");
     }
 }
