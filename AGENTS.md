@@ -152,6 +152,13 @@ lib as a plain DEPENDENCY of the `tests/` binaries, where no harness collects
 the `#[tokio::test]` functions, so their fixture helpers look unused and
 `-Dwarnings` makes that a failed build.
 
+A module whose only consumer of an import is the test function itself needs
+`#[allow(dead_code, unused_imports)]` — the same root cause, a different
+lint, and `allow(dead_code)` does not cover it. The existing modules in
+`blob_handler.rs` get away with `dead_code` alone because their fixture
+helpers are plain `async fn`s using the same imports, so the imports stay
+live; one with no such helper does not.
+
 ## Backend Pre-push checks
 
 When the change touches server code (anything under `src/`, `migrations/`,

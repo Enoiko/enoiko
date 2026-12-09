@@ -520,6 +520,14 @@ path = "benches/bench_blob_manifest.rs"
 harness = false
 required-features = ["bench"]
 
+# Chunk reference fragments — `= ANY` vs `@>` for the counting and existence
+# forms. Both return the same answer, so only a measurement separates them.
+[[bench]]
+name = "bench_chunk_ref_fragments"
+path = "benches/bench_chunk_ref_fragments.rs"
+harness = false
+required-features = ["bench"]
+
 # Blob download read-ahead benchmark — sweeps the local backend's chunk prefetch
 # depth (read_prefetch / buffered(N)) under disk-bound vs network-bound consumers
 # and warm vs cold page cache. No Postgres needed.

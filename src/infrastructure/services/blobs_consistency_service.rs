@@ -415,7 +415,12 @@ pub struct BlobsConsistencyCheck {
 /// `NOT EXISTS` guard inside `FilesReferenceSource`'s chunk-level fragment
 /// excludes CDC-path files from the legacy term so the two don't overlap.
 ///
-/// Array containment (`@>`) can use the GIN index on `chunk_hashes`.
+/// The chunk term uses array containment because `scalar = ANY(array)`
+/// CANNOT use a GIN index, while `@>` can:
+/// `idx_chunk_manifests_chunk_hashes_gin`
+/// (`20260628000000_delta_upload_gin_index`) was created for that form.
+/// Both forms return the same answer, so a revert to `= ANY` costs only
+/// the index and no test would notice — hence the note.
 ///
 /// # Panics
 ///
@@ -1105,7 +1110,7 @@ mod tests {
                       WHERE cnt_m.file_hash = cnt_f.blob_hash
                  ))
  + (SELECT COUNT(*) FROM storage.chunk_manifests cnt_m
-                   WHERE cnt_m.chunk_hashes @> ARRAY[b.hash::text]))::bigint AS actual_ref_count
+                   WHERE cnt_m.chunk_hashes @> ARRAY[(b.hash)::text]))::bigint AS actual_ref_count
    FROM storage.blobs b
   WHERE ($1::text IS NULL OR b.hash > $1)
   ORDER BY b.hash
@@ -1145,7 +1150,7 @@ mod tests {
                       WHERE cnt_m.file_hash = cnt_f.blob_hash
                  ))
  + (SELECT COUNT(*) FROM storage.chunk_manifests cnt_m
-                   WHERE cnt_m.chunk_hashes @> ARRAY[b.hash::text]))::bigint
+                   WHERE cnt_m.chunk_hashes @> ARRAY[(b.hash)::text]))::bigint
           WHERE b.hash = $1
             AND b.ref_count <> ((SELECT COUNT(*) FROM storage.files cnt_f
                WHERE cnt_f.blob_hash = b.hash
@@ -1154,7 +1159,7 @@ mod tests {
                       WHERE cnt_m.file_hash = cnt_f.blob_hash
                  ))
  + (SELECT COUNT(*) FROM storage.chunk_manifests cnt_m
-                   WHERE cnt_m.chunk_hashes @> ARRAY[b.hash::text]))::bigint"#;
+                   WHERE cnt_m.chunk_hashes @> ARRAY[(b.hash)::text]))::bigint"#;
         assert_eq!(sql, expected, "chunk repair statement changed:\n{sql}");
     }
 }

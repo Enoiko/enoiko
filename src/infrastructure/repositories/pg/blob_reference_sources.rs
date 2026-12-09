@@ -84,13 +84,21 @@ fn files_exists_sql(level: RefLevel, outer_hash_expr: &str) -> Option<String> {
 /// counting form as `(SELECT COUNT(*) …) > 0`, which scans every manifest
 /// listing the chunk before comparing — a heavily-deduplicated chunk is
 /// exactly the case where that is most expensive and least necessary.
+///
+/// Array containment is what reaches the index: `scalar = ANY(array)`
+/// CANNOT use a GIN index, so it scans `storage.chunk_manifests` whatever
+/// indexes exist. `idx_chunk_manifests_chunk_hashes_gin`
+/// (`20260628000000_delta_upload_gin_index`) was created for `@>`, and its
+/// own comment says so. Do not "simplify" this back to `= ANY`: the answer
+/// is identical, so every test here still passes, and the only thing lost
+/// is the index — which is the whole point of the override.
 fn chunks_exists_sql(level: RefLevel, outer_hash_expr: &str) -> Option<String> {
     match level {
         RefLevel::Chunk => {
             let m = MANIFEST_ALIAS;
             Some(format!(
                 "EXISTS (SELECT 1 FROM storage.chunk_manifests {m} \
-                 WHERE {outer_hash_expr} = ANY({m}.chunk_hashes))"
+                 WHERE {m}.chunk_hashes @> ARRAY[({outer_hash_expr})::text])"
             ))
         }
         RefLevel::Manifest => None,
@@ -98,13 +106,19 @@ fn chunks_exists_sql(level: RefLevel, outer_hash_expr: &str) -> Option<String> {
 }
 
 /// Fragment for [`ChunksReferenceSource`]. See [`files_ref_sql`].
+///
+/// Uses the same indexable containment form as [`chunks_exists_sql`], and
+/// the parentheses around the interpolated expression are deliberate: this
+/// takes an arbitrary caller-supplied SQL expression, and `::` binds
+/// tighter than most operators, so a compound `a || b` would cast only its
+/// last term.
 fn chunks_ref_sql(level: RefLevel, outer_hash_expr: &str) -> Option<String> {
     match level {
         RefLevel::Chunk => {
             let m = MANIFEST_ALIAS;
             Some(format!(
                 "(SELECT COUNT(*) FROM storage.chunk_manifests {m}
-                   WHERE {m}.chunk_hashes @> ARRAY[{outer_hash_expr}::text])"
+                   WHERE {m}.chunk_hashes @> ARRAY[({outer_hash_expr})::text])"
             ))
         }
         // A manifest is never referenced by another manifest.

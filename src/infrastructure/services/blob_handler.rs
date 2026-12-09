@@ -4881,7 +4881,7 @@ mod tests {
                               WHERE f.blob_hash = b.hash
                          )
                          AND NOT (EXISTS (SELECT 1 FROM storage.files cnt_f WHERE cnt_f.blob_hash = b.hash AND NOT EXISTS (SELECT 1 FROM storage.chunk_manifests cnt_m WHERE cnt_m.file_hash = cnt_f.blob_hash))
-        OR EXISTS (SELECT 1 FROM storage.chunk_manifests cnt_m WHERE b.hash = ANY(cnt_m.chunk_hashes)))
+        OR EXISTS (SELECT 1 FROM storage.chunk_manifests cnt_m WHERE cnt_m.chunk_hashes @> ARRAY[(b.hash)::text]))
                        LIMIT $1
                   )
                   RETURNING hash, size
