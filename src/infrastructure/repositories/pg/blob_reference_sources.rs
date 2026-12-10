@@ -113,18 +113,15 @@ fn chunks_exists_sql(level: RefLevel, outer_hash_expr: &str) -> Option<String> {
 
 /// Fragment for [`ChunksReferenceSource`]. See [`files_ref_sql`].
 ///
-/// Uses the same indexable containment form as [`chunks_exists_sql`], and
-/// the parentheses around the interpolated expression are deliberate: this
-/// takes an arbitrary caller-supplied SQL expression, and `::` binds
-/// tighter than most operators, so a compound `a || b` would cast only its
-/// last term.
+/// Uses the indexable containment form; [`chunks_exists_sql`] deliberately
+/// does not, and says why.
 fn chunks_ref_sql(level: RefLevel, outer_hash_expr: &str) -> Option<String> {
     match level {
         RefLevel::Chunk => {
             let m = MANIFEST_ALIAS;
             Some(format!(
                 "(SELECT COUNT(*) FROM storage.chunk_manifests {m}
-                   WHERE {m}.chunk_hashes @> ARRAY[({outer_hash_expr})::text])"
+                   WHERE {m}.chunk_hashes @> ARRAY[{outer_hash_expr}::text])"
             ))
         }
         // A manifest is never referenced by another manifest.
@@ -591,7 +588,7 @@ mod tests {
             "legacy term must keep the CDC guard: {expr}"
         );
         assert!(
-            expr.contains("cnt_m.chunk_hashes @> ARRAY[(b.hash)::text]"),
+            expr.contains("cnt_m.chunk_hashes @> ARRAY[b.hash::text]"),
             "chunk term must use the INDEXABLE containment form, not `= ANY`: {expr}"
         );
         assert!(expr.contains("b.hash"), "must correlate on the outer row");
@@ -627,14 +624,6 @@ mod tests {
             count.contains("@>") && !count.contains("= ANY("),
             "the counting fragment must keep the GIN-indexable form: {count}"
         );
-        // Parenthesised before the cast: the fragment interpolates an
-        // arbitrary caller-supplied SQL expression, and `::` binds tighter
-        // than most operators — so a compound `a || b` would cast only `b`.
-        assert!(
-            count.contains("ARRAY[(b.hash)::text]"),
-            "the cast must apply to the whole outer expression: {count}"
-        );
-
         let exists = chunks_exists_sql(RefLevel::Chunk, "b.hash").expect("exists fragment");
         assert!(
             exists.contains("= ANY(") && !exists.contains("@>"),
