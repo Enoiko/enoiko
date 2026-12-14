@@ -277,7 +277,29 @@ nom-exif = "3.6.1"
 extism = { version = "1.41", optional = true }
 toml = "1.1.2"
 file-rotate = { version = "0.7.6", optional = true }
-ort = { version = "2.0.0-rc.12", default-features = false, features = ["load-dynamic", "ndarray", "tracing", "api-24"], optional = true }
+# PINNED EXACTLY (`=`), and it has to be. `ort` has NO stable release — every
+# published version is a `2.0.0-rc.*` prerelease — and release candidates break
+# API between RCs. Cargo reads `"2.0.0-rc.12"` as `>=2.0.0-rc.12, <3.0.0`, so
+# rc.13/14/15 all satisfy it and a routine lockfile refresh walks forward.
+#
+# That is not hypothetical: the cargo-minor-patch PR moved the lock to rc.15,
+# where `Session::builder()` gained a required `&Environment` argument and
+# `EnvironmentBuilder::commit()` was removed — two compile errors from what
+# semver presented as a patch. Dependabot's no-majors rule cannot catch it,
+# because a prerelease bump is not a major; `.github/dependabot.yml` ignores
+# this crate outright for the same reason.
+#
+# Moving off the RC means `tract-onnx` (pure Rust, stable 0.23.x), which would
+# also drop the glibc requirement this feature carries — `load-dynamic` needs
+# ONNX Runtime's shared library and there is no musl build of it. Deliberate
+# work, not a bump: it needs the model-loading and inference paths rewritten
+# and re-benchmarked. Until then the RC stays, confined to this opt-in feature
+# (`default = []`), so it is absent from every default build.
+#
+# Tracked in Enoiko/enoiko#44, which holds the trade-offs, the SCRFD/ArcFace
+# operator-coverage test that decides whether tract is viable at all, and the
+# reminder to lift this pin and the Dependabot ignore TOGETHER.
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["load-dynamic", "ndarray", "tracing", "api-24"], optional = true }
 ndarray = { version = "0.17.2", optional = true }
 # `bench_support::process_metrics` uses `getrusage(RUSAGE_SELF)` for
 # portable CPU/RSS measurement across Linux + Darwin (replaces the

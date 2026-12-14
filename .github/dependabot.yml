@@ -121,6 +121,17 @@ updates:
       cargo-minor-patch:
         update-types: ["minor", "patch"]
     ignore:
+      # `ort` has NO stable release — every version is a `2.0.0-rc.*` — and
+      # RCs break API between candidates. The no-majors rule below does NOT
+      # catch this: rc.12 → rc.15 is a prerelease bump, not a major, so it
+      # arrives in `cargo-minor-patch` looking routine. It did, and the build
+      # failed on two API changes (`Session::builder` gained a required
+      # `&Environment`; `EnvironmentBuilder::commit` was removed).
+      #
+      # Cargo.toml pins it exactly (`=2.0.0-rc.12`) with the full reasoning.
+      # Lift both together when moving to `tract-onnx`, or if `ort` ever
+      # ships a stable 2.0.0 — tracked in Enoiko/enoiko#44.
+      - dependency-name: "ort"
       # NO MAJORS. A bump needs a reason — a security issue or a bug it fixes.
       # "A newer version exists" is not one, and a major is where the breaking
       # changes live, so proposing one unprompted generates work that gets
