@@ -10,12 +10,9 @@
 # compiled to `Policy::default()`'s `MinPrincipal::User`, and refused the
 # visitor. Fixed in Enoiko#116; see AtalayaLabs/OxiCloud#922.
 #
-# This is the ONLY wire coverage of OXICLOUD_BASE_PATH, and it is REST-only.
-# DAV takes the other branch of that resolver — `dav_area()` prefix-matches
-# `/webdav/`, so a prefixed DAV template fell through to `Op::Rest` — and is
-# pinned only as a unit test. Enoiko#115 tracks adding a `PROPFIND` leg and the
-# `{base}/` → `{base}` redirect here, to this file, since the server in this
-# run is already mounted under the prefix.
+# This is the ONLY wire coverage of OXICLOUD_BASE_PATH. It covers REST, one
+# WebDAV request and the `{base}/` redirect; CalDAV, CardDAV, NextCloud and
+# WOPI ride the same nest and are not repeated here.
 POST {{base_url}}/api/auth/login
 Content-Type: application/json
 { "username": "{{username}}", "password": "{{password}}" }
@@ -69,6 +66,22 @@ HTTP 201
 [Captures]
 share_token: jsonpath "$.token"
 
+# WebDAV answers under the prefix (Enoiko#115). An admin satisfies the REST
+# default policy too; the external user at the end is what proves `Op::Dav`.
+PROPFIND {{base_url}}/webdav/
+Authorization: Bearer {{admin_token}}
+Depth: 0
+
+HTTP 207
+
+# axum's `nest` leaves out the bare `{base}/`, so main.rs registers this
+# redirect by hand. Without it the address people type is a 404.
+GET {{base_url}}/?from=slash
+
+HTTP 308
+[Asserts]
+header "Location" == "/oxi?from=slash"
+
 # Hurl keeps the login cookies for the whole file. Clear the authenticated
 # session before creating the anonymous share session, while preserving the
 # separately named oxi_shares cookie that the public link will set.
@@ -100,5 +113,46 @@ body contains "{{shared_file_id}}"
 # anchored at a segment boundary precisely so it cannot turn a real operation
 # into a wrong key; this is that claim at the wire.
 GET {{base_url}}/api/users/{{owner_id}}
+
+HTTP 403
+
+# DAV takes the other branch of the resolver: `dav_area()` prefix-matches
+# `/webdav/`, so before Enoiko#116 a prefixed DAV request was judged by the
+# REST default, which admits external users. The DAV policy refuses them.
+POST {{base_url}}/api/auth/login
+Content-Type: application/json
+{ "username": "{{username}}", "password": "{{password}}" }
+
+HTTP 200
+[Captures]
+admin_token_2: jsonpath "$.access_token"
+
+POST {{base_url}}/api/grants
+Authorization: Bearer {{admin_token_2}}
+Content-Type: application/json
+{
+  "subject":  { "type": "email", "email": "guest@base-path.example" },
+  "resource": { "type": "folder", "id": "{{shared_folder_id}}" },
+  "role":     "viewer"
+}
+
+HTTP 201
+
+GET {{base_url}}/api/admin/smtp/test/captured?to=guest@base-path.example
+Authorization: Bearer {{admin_token_2}}
+
+HTTP 200
+[Captures]
+magic_token: jsonpath "$.text_body" regex "/magic/v1/([A-Za-z0-9_-]+)"
+
+GET {{base_url}}/magic/v1/{{magic_token}}
+
+HTTP 302
+[Captures]
+guest_token: cookie "oxicloud_access"
+
+PROPFIND {{base_url}}/webdav/
+Authorization: Bearer {{guest_token}}
+Depth: 0
 
 HTTP 403
