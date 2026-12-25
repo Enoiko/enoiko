@@ -1279,7 +1279,7 @@ async fn handle_get(
     // Range Requests — mount-style clients (rclone, davfs2, Finder) read
     // by ranges; serve 206/416 instead of re-sending the whole file on
     // every seek or resume.
-    if let Some(resp) = range_response(req.headers(), &file, &etag, file_retrieval_service).await {
+    if let Some(resp) = range_response(req.headers(), &file, &etag, file_retrieval_service).await? {
         return Ok(resp);
     }
 

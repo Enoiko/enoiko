@@ -16,11 +16,13 @@ use crate::application::ports::file_ports::FileRetrievalUseCase;
 use crate::application::ports::storage_ports::FileReadPort;
 use crate::application::ports::thumbnail_ports::{ThumbnailFormat, ThumbnailPort, ThumbnailSize};
 use crate::common::di::AppState;
+use crate::domain::errors::DomainError;
 use crate::domain::services::authorization::{Permission, Resource, Subject};
 // One definition of the thumbnail cache policy, shared with the REST
 // endpoint: both are Permission::Read gated, so both must stay `private`.
 use crate::infrastructure::services::thumbnail_service::ThumbnailService;
 use crate::interfaces::api::handlers::file_handler::FileHandler;
+use crate::interfaces::errors::hidden_read_status;
 use crate::interfaces::middleware::auth::AuthUser;
 use uuid::Uuid;
 
@@ -32,6 +34,20 @@ pub struct PreviewParams {
     y: Option<u32>,
     #[serde(rename = "forceIcon")]
     force_icon: Option<u8>,
+}
+
+/// Absent and denied share one answer; a failed lookup is neither.
+fn read_error_response(err: &DomainError) -> Response {
+    let status = hidden_read_status(err);
+    let body = if status == StatusCode::NOT_FOUND {
+        "File not found"
+    } else {
+        "Preview unavailable"
+    };
+    Response::builder()
+        .status(status)
+        .body(Body::from(body))
+        .unwrap()
 }
 
 /// Handle Nextcloud preview requests.
@@ -67,12 +83,7 @@ pub async fn handle_preview(
     let object_id = match state.nextcloud.as_ref() {
         Some(nc) => match nc.file_ids.get_oxicloud_id(nc_file_id).await {
             Ok(id) => id,
-            Err(_) => {
-                return Response::builder()
-                    .status(StatusCode::NOT_FOUND)
-                    .body(Body::from("File not found"))
-                    .unwrap();
-            }
+            Err(e) => return read_error_response(&e),
         },
         None => {
             return Response::builder()
@@ -90,12 +101,7 @@ pub async fn handle_preview(
         .await
     {
         Ok(file) => file,
-        Err(_) => {
-            return Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .body(Body::from("File not found"))
-                .unwrap();
-        }
+        Err(e) => return read_error_response(&e),
     };
 
     // Verify the authenticated user can Read this file. Anti-enum: any
@@ -110,7 +116,7 @@ pub async fn handle_preview(
                 .unwrap();
         }
     };
-    if state
+    if let Err(e) = state
         .authorization
         .require(
             Subject::User(user.id),
@@ -118,12 +124,8 @@ pub async fn handle_preview(
             Resource::File(file_uuid),
         )
         .await
-        .is_err()
     {
-        return Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .body(Body::from("File not found"))
-            .unwrap();
+        return read_error_response(&e);
     }
 
     // Determine thumbnail size based on request params
@@ -164,12 +166,7 @@ pub async fn handle_preview(
         .await
     {
         Ok(hash) => hash,
-        Err(_) => {
-            return Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .body(Body::from("File blob not found"))
-                .unwrap();
-        }
+        Err(e) => return read_error_response(&e),
     };
     // Same tier-precedence resolution as the REST endpoint: an uploaded
     // preview's own hash, else a derived thumbnail's own hash, else the
@@ -269,5 +266,21 @@ pub async fn handle_preview(
                 .body(Body::from("Failed to generate thumbnail"))
                 .unwrap()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every failed lookup was a 404, so a database outage told NextCloud
+    /// clients that their files were gone.
+    #[test]
+    fn only_absent_or_denied_is_404() {
+        let status = |e: DomainError| read_error_response(&e).status();
+        assert_eq!(status(DomainError::not_found("File", "x")), 404);
+        assert_eq!(status(DomainError::access_denied("File", "x")), 404);
+        assert_eq!(status(DomainError::internal_error("File", "db down")), 500);
+        assert_eq!(status(DomainError::transient_backend("Blob", "stale")), 503);
     }
 }

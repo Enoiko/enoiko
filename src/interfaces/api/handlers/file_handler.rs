@@ -1333,7 +1333,6 @@ impl FileHandler {
                 if let Some(range) = valid_ranges.first() {
                     let start = *range.start();
                     let end = *range.end();
-                    let range_length = end - start + 1;
                     let disposition =
                         Self::content_disposition(&file_dto.name, &file_dto.mime_type, &params);
 
@@ -1344,39 +1343,20 @@ impl FileHandler {
                     // for nothing. Use the non-perms range read, matching the
                     // share-landing and WebDAV range paths which authorize once
                     // then stream (benches/ROUND7.md).
-                    match retrieval
+                    let content = retrieval
                         .get_file_range_preloaded(&file_dto, start, Some(end + 1))
                         .await
-                    {
-                        Ok(content) => {
-                            let body = match content {
-                                RangeContent::Bytes(b) => Body::from(b),
-                                RangeContent::Stream(s) => Body::from_stream(Box::into_pin(s)),
-                            };
-                            return Response::builder()
-                                .status(StatusCode::PARTIAL_CONTENT)
-                                .header(header::CONTENT_TYPE, &*file_dto.mime_type)
-                                .header(header::CONTENT_DISPOSITION, &disposition)
-                                .header(header::CONTENT_LENGTH, range_length)
-                                .header(
-                                    header::CONTENT_RANGE,
-                                    format!("bytes {}-{}/{}", start, end, file_dto.size),
-                                )
-                                .header(header::ACCEPT_RANGES, "bytes")
-                                .header(header::ETAG, &etag)
-                                .header(
-                                    header::CACHE_CONTROL,
-                                    "private, max-age=3600, must-revalidate",
-                                )
-                                .body(body)
-                                .unwrap()
-                                .into_response();
-                        }
-                        Err(err) => {
-                            tracing::error!("Error creating range stream: {}", err);
-                            // fall through to normal download
-                        }
-                    }
+                        .map(|content| match content {
+                            RangeContent::Bytes(b) => Body::from(b),
+                            RangeContent::Stream(s) => Body::from_stream(Box::into_pin(s)),
+                        });
+                    return Self::range_reply(
+                        content,
+                        (start, end, file_dto.size),
+                        &file_dto.mime_type,
+                        &disposition,
+                        &etag,
+                    );
                 }
             } else {
                 return Response::builder()
@@ -1462,6 +1442,39 @@ impl FileHandler {
         }
     }
 
+    /// 206 for the inclusive range `start..=end` of `size` bytes, or the read's
+    /// own error: falling back to a full `200` would hide a storage failure.
+    fn range_reply(
+        content: Result<Body, DomainError>,
+        (start, end, size): (u64, u64, u64),
+        mime_type: &str,
+        disposition: &str,
+        etag: &str,
+    ) -> axum::response::Response {
+        let body = match content {
+            Ok(body) => body,
+            Err(err) => return AppError::from(err).into_response(),
+        };
+        Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_TYPE, mime_type)
+            .header(header::CONTENT_DISPOSITION, disposition)
+            .header(header::CONTENT_LENGTH, end - start + 1)
+            .header(
+                header::CONTENT_RANGE,
+                format!("bytes {}-{}/{}", start, end, size),
+            )
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::ETAG, etag)
+            .header(
+                header::CACHE_CONTROL,
+                "private, max-age=3600, must-revalidate",
+            )
+            .body(body)
+            .unwrap()
+            .into_response()
+    }
+
     /// Download a file living inside an external mount: stat via the provider
     /// (authorized against the mount root), then serve metadata / 304 / Range /
     /// full stream straight from the backend. No blob cache, dedup, or WebP
@@ -1532,37 +1545,18 @@ impl FileHandler {
                     .into_response();
             }
             MountRangePlan::Range { start, end } => {
-                let range_length = end - start + 1;
                 let disposition = Self::content_disposition(name, &stat.mime_type, params);
-                match retrieval
+                let content = retrieval
                     .open_mount_file_with_perms(cfg, node_id, caller_id, Some((start, Some(end))))
                     .await
-                {
-                    Ok(stream) => {
-                        return Response::builder()
-                            .status(StatusCode::PARTIAL_CONTENT)
-                            .header(header::CONTENT_TYPE, &stat.mime_type)
-                            .header(header::CONTENT_DISPOSITION, &disposition)
-                            .header(header::CONTENT_LENGTH, range_length)
-                            .header(
-                                header::CONTENT_RANGE,
-                                format!("bytes {}-{}/{}", start, end, stat.size),
-                            )
-                            .header(header::ACCEPT_RANGES, "bytes")
-                            .header(header::ETAG, &etag)
-                            .header(
-                                header::CACHE_CONTROL,
-                                "private, max-age=3600, must-revalidate",
-                            )
-                            .body(Body::from_stream(stream))
-                            .unwrap()
-                            .into_response();
-                    }
-                    Err(err) => {
-                        tracing::error!("Error creating mount range stream: {}", err);
-                        // fall through to full download
-                    }
-                }
+                    .map(Body::from_stream);
+                return Self::range_reply(
+                    content,
+                    (start, end, stat.size),
+                    &stat.mime_type,
+                    &disposition,
+                    &etag,
+                );
             }
         }
 
@@ -2525,5 +2519,34 @@ mod upload_conflict_helper_tests {
 
         assert!(FileHandler::parse_source_mtime_str("not-a-number", uid, "test.mtime").is_err());
         assert!(FileHandler::parse_source_mtime_str("1000", uid, "test.mtime").is_err());
+    }
+}
+
+#[cfg(test)]
+mod range_reply_tests {
+    use super::*;
+
+    fn reply(content: Result<Body, DomainError>) -> axum::response::Response {
+        FileHandler::range_reply(content, (2, 5, 10), "text/plain", "inline", "\"e\"")
+    }
+
+    /// A ranged read that failed was retried as a full download and answered
+    /// `200`; both the native and the mount path now reply through here.
+    #[test]
+    fn failed_range_read_keeps_its_status() {
+        let fault = reply(Err(DomainError::internal_error("Blob", "disk")));
+        assert_eq!(fault.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let outage = reply(Err(DomainError::transient_backend("Blob", "stale mount")));
+        assert_eq!(outage.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let gone = reply(Err(DomainError::not_found("File", "x")));
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn range_reply_describes_the_inclusive_range() {
+        let ok = reply(Ok(Body::from("cdef")));
+        assert_eq!(ok.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(ok.headers()[header::CONTENT_RANGE], "bytes 2-5/10");
+        assert_eq!(ok.headers()[header::CONTENT_LENGTH], "4");
     }
 }

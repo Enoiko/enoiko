@@ -589,7 +589,7 @@ async fn handle_get(
     }
 
     // Range Requests — serve 206/416 instead of the whole file on seeks.
-    if let Some(resp) = range_response(headers, &file, &etag, file_service).await {
+    if let Some(resp) = range_response(headers, &file, &etag, file_service).await? {
         return Ok(resp);
     }
 

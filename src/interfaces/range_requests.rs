@@ -15,6 +15,8 @@ use std::sync::Arc;
 use crate::application::dtos::file_dto::FileDto;
 use crate::application::ports::file_ports::RangeContent;
 use crate::application::services::file_retrieval_service::FileRetrievalService;
+use crate::domain::errors::{DomainError, ErrorKind};
+use crate::interfaces::errors::AppError;
 
 /// `If-None-Match` short-circuit: returns a `304 Not Modified` response
 /// when the client already holds the current representation. `etag` must
@@ -38,8 +40,8 @@ pub fn not_modified_response(headers: &HeaderMap, etag: &str) -> Option<Response
 ///
 /// Returns `Some(206)` with the requested byte range, `Some(416)` when
 /// the range cannot be satisfied, or `None` when no (parseable) range
-/// was requested or the range stream could not be created — callers
-/// fall through to the full-body response, mirroring the REST handler.
+/// was requested — callers fall through to the full-body response. A
+/// range that cannot be read is an error, never a full `200`.
 ///
 /// The caller has already resolved access to the file (path-resolver /
 /// ownership), so this uses the unscoped range stream — same contract
@@ -49,24 +51,31 @@ pub async fn range_response(
     file: &FileDto,
     etag: &str,
     retrieval: &Arc<FileRetrievalService>,
-) -> Option<Response<Body>> {
-    let range_str = headers.get(header::RANGE)?.to_str().ok()?;
-    let ranges = parse_range_header(range_str).ok()?;
+) -> Result<Option<Response<Body>>, AppError> {
+    let Some(ranges) = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| parse_range_header(v).ok())
+    else {
+        return Ok(None);
+    };
 
     let valid_ranges = match ranges.validate(file.size) {
         Ok(v) => v,
         Err(_) => {
-            return Some(
+            return Ok(Some(
                 Response::builder()
                     .status(StatusCode::RANGE_NOT_SATISFIABLE)
                     .header(header::CONTENT_RANGE, format!("bytes */{}", file.size))
                     .body(Body::empty())
                     .unwrap(),
-            );
+            ));
         }
     };
 
-    let range = valid_ranges.first()?;
+    let Some(range) = valid_ranges.first() else {
+        return Ok(None);
+    };
     let start = *range.start();
     let end = *range.end();
     let range_length = end - start + 1;
@@ -95,11 +104,65 @@ pub async fn range_response(
                     .header(header::ETAG, etag),
                 &file.mime_type,
             );
-            Some(builder.body(body).unwrap())
+            Ok(Some(builder.body(body).unwrap()))
         }
         Err(err) => {
             tracing::error!("Error creating range stream: {}", err);
-            None // fall through to the full download
+            Err(range_read_error(err))
         }
+    }
+}
+
+/// The file itself was found, so missing content is a server fault: a 404
+/// would tell a sync client that the file was deleted.
+fn range_read_error(err: DomainError) -> AppError {
+    if err.kind == ErrorKind::NotFound {
+        return AppError::internal_error("Failed to read file content");
+    }
+    err.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infrastructure::repositories::pg::file_blob_read_repository::FileBlobReadRepository;
+
+    /// Replies to `range` on a 100-byte file whose every read fails.
+    async fn reply(range: &str) -> Result<Option<Response<Body>>, AppError> {
+        let retrieval = Arc::new(FileRetrievalService::new(Arc::new(
+            FileBlobReadRepository::new_stub(),
+        )));
+        let file = FileDto {
+            size: 100,
+            ..Default::default()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, range.parse().unwrap());
+        range_response(&headers, &file, "\"e\"", &retrieval).await
+    }
+
+    /// A failed ranged read fell through to a full `200`, so a resuming
+    /// client got the whole file, or a second failure, for one chunk.
+    #[tokio::test]
+    async fn failed_range_read_is_an_error_not_a_full_download() {
+        let err = reply("bytes=0-9")
+            .await
+            .expect_err("a failed range read must not fall through");
+        assert_eq!(err.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn missing_content_of_an_existing_file_is_not_404() {
+        let status = |e| range_read_error(e).status_code;
+        assert_eq!(status(DomainError::not_found("Blob", "x")), 500);
+        assert_eq!(status(DomainError::transient_backend("Blob", "x")), 503);
+    }
+
+    /// RFC 9110 §14.2: an unparsable Range is ignored, not refused.
+    #[tokio::test]
+    async fn unparsable_range_still_falls_through() {
+        assert!(reply("lines=1-2").await.unwrap().is_none());
+        let beyond = reply("bytes=500-").await.unwrap().unwrap();
+        assert_eq!(beyond.status(), StatusCode::RANGE_NOT_SATISFIABLE);
     }
 }

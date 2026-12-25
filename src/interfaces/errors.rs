@@ -288,6 +288,18 @@ pub fn status_for_kind(kind: ErrorKind) -> StatusCode {
     }
 }
 
+/// Status for a failed read behind an anti-enumeration 404: absent and denied
+/// stay indistinguishable, but a read that failed proves neither.
+pub fn hidden_read_status(err: &DomainError) -> StatusCode {
+    match err.kind {
+        ErrorKind::NotFound | ErrorKind::AccessDenied => StatusCode::NOT_FOUND,
+        kind => {
+            tracing::error!("Read failed: {}", err);
+            status_for_kind(kind)
+        }
+    }
+}
+
 impl From<DomainError> for AppError {
     fn from(err: DomainError) -> Self {
         // Drop the domain message: it names the rejection reason, which

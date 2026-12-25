@@ -9,6 +9,9 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::common::di::AppState;
+use crate::domain::errors::{DomainError, ErrorKind};
+use crate::infrastructure::services::blob_handler::BlobHandler;
+use crate::interfaces::errors::AppError;
 use crate::interfaces::middleware::auth::AuthUser;
 use std::sync::Arc;
 
@@ -51,6 +54,47 @@ fn blob_response(hash: &str, content_type: &str, size: u64, body: Body) -> Respo
         .header("X-Dedup-Hash", hash)
         .body(body)
         .unwrap()
+}
+
+fn blob_not_found() -> axum::response::Response {
+    Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"error": "Blob not found"}"#))
+        .unwrap()
+        .into_response()
+}
+
+/// An absent blob looks like one the caller does not own; a failed read is
+/// neither and keeps its own status.
+fn blob_read_error(err: DomainError) -> axum::response::Response {
+    if err.kind == ErrorKind::NotFound {
+        return blob_not_found();
+    }
+    AppError::from(err).into_response()
+}
+
+/// The caller's entitlement to `hash` must already be established.
+async fn blob_content_response(dedup: &BlobHandler, hash: &str) -> axum::response::Response {
+    // Get metadata first for content-type
+    let content_type = dedup
+        .get_blob_metadata(hash)
+        .await
+        .and_then(|m| m.content_type)
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+
+    let size = match dedup.blob_size(hash).await {
+        Ok(s) => s,
+        Err(e) => return blob_read_error(e),
+    };
+
+    // Stream blob in 64 KB chunks — constant memory regardless of size
+    match dedup.read_blob_stream(hash).await {
+        Ok(stream) => {
+            blob_response(hash, &content_type, size, Body::from_stream(stream)).into_response()
+        }
+        Err(e) => blob_read_error(e),
+    }
 }
 
 /// Response for the user-facing `GET /api/dedup/check/{hash}`.
@@ -507,43 +551,10 @@ impl DedupHandler {
             .user_owns_blob_reference(&hash, &auth_user.id.to_string())
             .await
         {
-            return Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"error": "Blob not found"}"#))
-                .unwrap()
-                .into_response();
+            return blob_not_found();
         }
 
-        // Get metadata first for content-type
-        let metadata = dedup.get_blob_metadata(&hash).await;
-        let content_type = metadata
-            .as_ref()
-            .and_then(|m| m.content_type.clone())
-            .unwrap_or_else(|| "application/octet-stream".to_string());
-
-        // Stream blob in 64 KB chunks — constant memory regardless of size
-        let size = match dedup.blob_size(&hash).await {
-            Ok(s) => s,
-            Err(_) => {
-                return Response::builder()
-                    .status(StatusCode::NOT_FOUND)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"error": "Blob not found"}"#))
-                    .unwrap()
-                    .into_response();
-            }
-        };
-
-        match dedup.read_blob_stream(&hash).await {
-            Ok(stream) => blob_response(&hash, &content_type, size, Body::from_stream(stream)),
-            Err(_) => Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"error": "Blob not found"}"#))
-                .unwrap()
-                .into_response(),
-        }
+        blob_content_response(dedup, &hash).await
     }
 
     /// Force recalculation of statistics from disk
@@ -750,6 +761,42 @@ pub async fn recalculate_stats(
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    /// A chunked blob whose only chunk cannot be read, plus the reply for it.
+    async fn read_with_chunk(chunk: &str) -> axum::response::Response {
+        let dedup = BlobHandler::new_stub();
+        let hash = "a1".repeat(32);
+        dedup.cache_manifest_for_test(&hash, chunk, 21).await;
+        blob_content_response(&dedup, &hash).await
+    }
+
+    /// Any read error was answered 404, telling the client that content it
+    /// owns no longer exists.
+    #[tokio::test]
+    async fn blob_size_failure_is_not_404() {
+        // No cached manifest: the size lookup hits the unreachable database.
+        let size = blob_content_response(&BlobHandler::new_stub(), &"b2".repeat(32)).await;
+        assert_eq!(size.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn blob_read_failure_is_not_404() {
+        // A NUL in the path is a portable I/O error other than NotFound.
+        let read = read_with_chunk("ab\0bad").await;
+        assert_eq!(read.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// Absent content must stay byte-identical to the not-owned answer.
+    #[tokio::test]
+    async fn absent_blob_answers_like_a_blob_not_owned() {
+        let absent = read_with_chunk(&"ee".repeat(32)).await;
+        assert_eq!(absent.status(), StatusCode::NOT_FOUND);
+        let body = |r: axum::response::Response| axum::body::to_bytes(r.into_body(), 1024);
+        assert_eq!(
+            body(absent).await.unwrap(),
+            body(blob_not_found()).await.unwrap()
+        );
+    }
 
     /// Verify that the hash-on-write pattern produces the same BLAKE3 hash
     /// as hashing the entire content at once.

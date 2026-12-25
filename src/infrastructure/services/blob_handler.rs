@@ -1526,6 +1526,19 @@ impl BlobHandler {
         }
     }
 
+    /// Seeds a one-chunk manifest so reads reach the backend without a database.
+    #[cfg(test)]
+    pub(crate) async fn cache_manifest_for_test(&self, hash: &str, chunk: &str, size: i64) {
+        let manifest = ChunkManifest {
+            chunk_hashes: vec![chunk.to_owned()],
+            chunk_sizes: vec![size],
+            total_size: size,
+        };
+        self.manifest_cache
+            .insert(hash.to_owned(), Arc::new(manifest))
+            .await;
+    }
+
     /// Initialize the service (delegate to backend + log stats from PG).
     pub async fn initialize(&self) -> Result<(), DomainError> {
         self.backend.initialize().await?;
