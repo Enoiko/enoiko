@@ -14,8 +14,11 @@ membership and roles:
   always rejected when the mount is configured as read-only.
 
 Removing a mount deletes only its Enoiko mount-root and configuration. It does
-not delete the provider's root directory. Deleting files or folders *inside* a
-writable mount is permanent because external mounts do not use Enoiko trash.
+not delete the provider's root directory. If files were stored in Enoiko itself
+below the mount, which the mount hid, the folder stays as a normal folder that
+shows them; rename it before creating a mount with the same name. Deleting files
+or folders *inside* a writable mount is permanent because external mounts do not
+use Enoiko trash.
 
 Mounts created before drive selection was introduced remain attached to their
 existing drive, normally the configuring administrator's personal drive. To
