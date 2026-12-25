@@ -29,18 +29,14 @@ pub(crate) fn move_copy_overlap_error(
     dst: &str,
 ) -> Option<crate::interfaces::errors::AppError> {
     use crate::interfaces::errors::AppError;
-    let (src, dst) = (src.trim_matches('/'), dst.trim_matches('/'));
-    let inside = |inner: &str, outer: &str| {
-        outer.is_empty()
-            || inner
-                .strip_prefix(outer)
-                .is_some_and(|r| r.starts_with('/'))
-    };
+    // The resolvers ignore empty segments, so `a//b` and `a/b` are one resource.
+    let segments = |p| str::split(p, '/').filter(|s| !s.is_empty()).collect();
+    let (src, dst): (Vec<_>, Vec<_>) = (segments(src), segments(dst));
     if src == dst {
         Some(AppError::forbidden(
             "Source and destination are the same resource",
         ))
-    } else if inside(dst, src) || inside(src, dst) {
+    } else if dst.starts_with(&src) || src.starts_with(&dst) {
         Some(AppError::conflict("Source and destination overlap"))
     } else {
         None
@@ -124,6 +120,15 @@ mod move_copy_overlap_tests {
             status("Personal/f/sub", "Personal"),
             Some(StatusCode::CONFLICT)
         );
+    }
+
+    /// `COPY /a//b -> /a/b` with `Depth: 0` slipped past a string compare and
+    /// replaced the folder with an empty one.
+    #[test]
+    fn repeated_slashes_do_not_hide_an_overlap() {
+        assert_eq!(status("P/a//b", "P/a/b"), Some(StatusCode::FORBIDDEN));
+        assert_eq!(status("P/a//b/c", "P/a/b"), Some(StatusCode::CONFLICT));
+        assert_eq!(status("P/a/b", "P/a//b/c"), Some(StatusCode::CONFLICT));
     }
 
     #[test]

@@ -85,7 +85,7 @@ impl OverwriteService {
                 this.check_move(&source, &to, caller_id).await?;
             }
             let op = this.do_move(&source, &source_name, to, &name, caller_id);
-            this.replacing(replaced, caller_id, op).await
+            this.replacing(&source, replaced, caller_id, op).await
         })
         .await
     }
@@ -118,7 +118,7 @@ impl OverwriteService {
                     .await?;
             }
             let op = this.do_copy(&source, parent_id, name, recursive, caller_id);
-            this.replacing(replaced, caller_id, op).await
+            this.replacing(&source, replaced, caller_id, op).await
         })
         .await
     }
@@ -266,6 +266,7 @@ impl OverwriteService {
     /// place if it fails.
     async fn replacing(
         &self,
+        source: &Node,
         replaced: Option<Replaced>,
         caller_id: Uuid,
         op: impl Future<Output = Result<(), DomainError>>,
@@ -273,6 +274,13 @@ impl OverwriteService {
         let Some(replaced) = replaced else {
             return op.await;
         };
+        // Two spellings of a path (NFD/NFC) can name one row: replacing it with itself deletes it.
+        if source.id() == replaced.node.id() {
+            return Err(DomainError::access_denied(
+                "Overwrite",
+                "Source and destination are the same resource",
+            ));
+        }
         // ponytail: mounts have no trash to hide an entry in, so only the
         // up-front checks protect it; needs a provider-side atomic replace.
         if is_external_id(replaced.node.id()) {
@@ -333,4 +341,61 @@ async fn run_to_completion(
     tokio::spawn(work.in_current_span())
         .await
         .map_err(|e| DomainError::internal_error("Overwrite", format!("task failed: {e}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::application::services::external_mount_router::MountRouter;
+    use crate::application::services::file_lifecycle_service::FileLifecycleService;
+    use crate::application::services::mount_registry::MountRegistry;
+    use crate::domain::errors::ErrorKind;
+    use crate::infrastructure::repositories::pg::{FileBlobWriteRepository, FolderDbRepository};
+    use crate::infrastructure::services::pg_acl_engine::PgAclEngine;
+
+    fn service() -> OverwriteService {
+        let authz = Arc::new(PgAclEngine::new_stub());
+        OverwriteService::new(
+            Arc::new(FileManagementService::with_trash(
+                Arc::new(FileBlobWriteRepository::new_stub()),
+                None,
+                None,
+                None,
+                None,
+                authz.clone(),
+            )),
+            Arc::new(FolderService::new(
+                Arc::new(FolderDbRepository::new_stub()),
+                authz,
+                Arc::new(FileLifecycleService::new()),
+                Arc::new(MountRouter::new(Arc::new(MountRegistry::empty()))),
+            )),
+        )
+    }
+
+    /// An NFD -> NFC MOVE resolved both ends to one row, set it aside, moved
+    /// nothing and then deleted it. The stub has no database, so any attempt
+    /// to touch the row surfaces as another error kind.
+    #[tokio::test]
+    async fn replacing_a_resource_with_itself_is_refused_before_it_is_touched() {
+        let id = Uuid::new_v4().to_string();
+        for node in [Node::File(id.clone()), Node::Folder(id)] {
+            let ran = AtomicBool::new(false);
+            let replaced = Replaced {
+                node: node.clone(),
+                keep_file_in_trash: false,
+            };
+            let err = service()
+                .replacing(&node, Some(replaced), Uuid::new_v4(), async {
+                    ran.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+                .expect_err("same resource must be refused");
+            assert_eq!(err.kind, ErrorKind::AccessDenied, "{node:?}: {err}");
+            assert!(!ran.load(Ordering::SeqCst));
+        }
+    }
 }
