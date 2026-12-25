@@ -111,7 +111,7 @@ The symmetric flow — add `none:` AFTER the current key, restart, rotate, drop 
 OXICLOUD_STORAGE_local_main_ENCRYPTION_KEY=aes-256-gcm:<KEY>,none:
 ```
 
-After the rotation job completes and the entry card says done, remove the AES pair (or the whole variable) and restart. All files on that entry are now plaintext.
+After the rotation job completes and the entry card says done, start `backend_consistency` with `?deep=true` for this entry. Only when that run has finished without findings, remove the AES pair (or the whole variable) and restart; a file that is still encrypted cannot be recovered without the key. All files on that entry are now plaintext.
 
 ## Checking a backend
 

@@ -167,19 +167,19 @@ extensible without a magic-byte rewrite.
 
 Deployments that predate the key-rotation implementation have blobs
 on disk with no `OXCPT` header — the pipeline calls these `Legacy`
-format. Reads try to
-decrypt with each pair-list key; if all fail, a last-resort branch
-computes `BLAKE3(raw_bytes)` and returns the bytes as plaintext iff
-the digest matches the expected hash. Zero-false-positive by
-construction (content-addressable proof). Emits
+format. Reads compute `BLAKE3(raw_bytes)` first and return the bytes as
+plaintext iff the digest matches the expected hash; otherwise they try
+every key in the pair-list, whatever the head is. Zero-false-positive by
+construction (content-addressable proof). Blobs written up to v0.5 are
+named by their SHA-256, which is accepted last. Emits
 `encryption.legacy_plaintext_rescued` audit lines so operators can
 spot which blobs still need re-writing. See
-`encrypted_blob_backend.rs::read_dispatch` last branch.
+`encrypted_blob_backend.rs::read_dispatch`.
 
 The same comparison runs first for bytes that do start with `OXCPT`: a
 file uploaded to a raw store can begin with a frame itself, and must not
-be unwrapped. That is one BLAKE3 pass per read of a framed blob, over the
-whole blob for a ranged read too (≤ 1 MiB for CDC chunks).
+be unwrapped. That is one BLAKE3 pass per read, over the whole blob for a
+ranged read too (≤ 1 MiB for CDC chunks).
 
 The rescue is transparent — downloads, thumbnails, consistency
 checks, and rotation all benefit. The first time `backend_rotate`
@@ -197,14 +197,17 @@ Encryption is configured per storage entry via a comma-separated
 **pair list**:
 
 ```bash
-OXICLOUD_STORAGE_<name>_ENCRYPTION_KEY='aes_gcm:<b64_key1>,aes_gcm:<b64_key2>,none:'
+OXICLOUD_STORAGE_<name>_ENCRYPTION_KEY='aes-256-gcm:<b64_old_key>,aes-256-gcm:<b64_new_key>'
 ```
 
-The **head** is the leftmost entry — writes use this key. Every entry
-in the list is available for reads (fallback loop). `none:` in the
-list declares "raw plaintext is a legitimate on-disk shape for this
-backend" — the leftmost `none:` becomes the head if placed first,
-otherwise it enables the plaintext-fallback branch of `read_dispatch`.
+The **head** is the LAST entry — writes use this pair. Every entry in
+the list is available for reads. `none:` in last place therefore writes
+new blobs unencrypted, and `backend_rotate` then decrypts the existing
+ones. Keep the old key in the list until that run and a
+`backend_consistency` run with `deep=true` have both finished without
+findings. Up to v0.11.0 a rotate to `none:` stored header-less encrypted
+blobs as if the ciphertext were the content; only the deep run finds
+those (`blob_corrupted`), and only the old key can still recover them.
 
 ### Rotate job (`backend_rotate`)
 
