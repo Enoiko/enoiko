@@ -119,26 +119,41 @@ Covers all 32 open upstream PRs as of 2026-12-22 plus what has already landed
 here. Twelve authors; the two largest rows (#791 at +14k, #966 at +15k) are each
 bigger than everything Pldnwlf has open combined.
 
-**@Pldnwlf is contributing here directly.** They have been in touch and will
-fix issues on Enoiko rather than only upstream — which matters to this table,
-because they author **eight** of the open `triage` rows, more than anyone else.
+**@Pldnwlf is contributing here directly**, and that has now played out:
+**all thirteen of their rows read `merged`** — none is still in `triage`. The
+paragraph here used to say they authored eight of the open `triage` rows and
+to ask before picking one of theirs. There is nothing left to ask about, so
+the advice is kept for the next contributor in that position rather than for
+them:
 
-So ask before picking one of theirs. A pick resolves the bug but spends their
-design twice and credits it once, and the same reasoning already applies to
-#791: the author bringing a change here against our current code beats us
-reinterpreting their patch against code they have never seen. Where they would
-rather we took the upstream patch, the pick is still the right move — the point
-is that the question now has someone to ask.
+> Ask before picking someone's open row. A pick resolves the bug but spends
+> their design twice and credits it once — the author bringing a change here
+> against our current code beats us reinterpreting their patch against code
+> they have never seen. Where they would rather we took the upstream patch,
+> the pick is still the right move; the point is that the question has someone
+> to ask.
+
+Their contribution did not stop at authoring. Two code-reading reviews of
+merged picks found real defects our suites missed — #918 (*a blob read error
+is not proof of absence*) and [#159](https://github.com/Enoiko/enoiko/issues/159)
+(the same invariant in the WebDAV LOCK path, where a failed lookup now writes
+a file). Both were reported with "I did not run it", and both reproduced
+exactly.
 
 **These are our bugs too.** This repo inherited 441 commits of that code, so a
 real bug there is a real bug here until triage proves otherwise. Triage asks one
 question per row: *is this bug still present in Enoiko's current code?*
 
-Why the `pending` ones are stuck rather than rejected: upstream's
-`Security Audit` fails on 8 advisories its 55-entry `.cargo/audit.toml` does not
-cover, and merges appear to run newest-first and stop at the first red PR — so
-#903 has been green, mergeable and untouched since 8 December. Nothing has
-merged upstream since 13 December.
+**No row is `pending` any more** — every pick that had a branch has landed.
+The paragraph here used to explain why they were stuck: upstream's
+`Security Audit` fails on 8 advisories its 55-entry `.cargo/audit.toml` does
+not cover, and merges appeared to run newest-first and stop at the first red
+PR, leaving #903 green, mergeable and untouched since 8 December.
+
+That stall has partly broken: **#1024 merged upstream on 2026-12-25**, the
+first since 13 December. #903 is still open there. Our picks never depended on
+it — a `merged` row here keeps its upstream ref precisely because the upstream
+PR can stay open indefinitely, as #1016 and #1023 still are.
 
 `area` is a FIRST-PASS READ OF THE TITLE, not a judgement — correct it when you
 triage the row.
@@ -184,7 +199,8 @@ not an omission here, and `—` says so rather than leaving the cell ambiguous.
 
 | upstream | issue | author | area | +lines | decision | enoiko | what |
 |---|---|---|---|---|---|---|---|
-| [#1024](https://github.com/AtalayaLabs/oxicloud/pull/1024) | — | dburman | security | +88 | `pending` | [Enoiko#157](https://github.com/Enoiko/enoiko/pull/157)] | fix(tls): install `aws-lc-rs` as the process-wide rustls provider so outbound HTTPS and SMTP offer `X25519MLKEM768`. Real gap here — nothing installed a provider, so reqwest (OIDC, WOPI, webhooks, GeoIP), lettre and ureq fell back to `ring` and offered classical groups only. **S3 was never affected**: `aws-smithy-http-client` enables `prefer-post-quantum` itself, so the SDK has offered the hybrid group all along; `sqlx` keeps `ring` and stays classical. Two amendments on pick: the `install_default()` result is logged to `audit` instead of discarded (a posture control that fails open must say so), and the call sits before `main`'s PDF-child dispatch so "no TLS client precedes the provider" holds by construction. Also corrected `docs/architecture/cryptographic-posture.md`, which called outbound TLS posture "not in this repository" — true of inbound, false of outbound. |
+| [#1023](https://github.com/AtalayaLabs/oxicloud/pull/1023) | — | voidmatcha | test | +10 | `merged` | [Enoiko#158](https://github.com/Enoiko/enoiko/pull/158) | test(e2e): a password reset by an admin must leave the user able to sign in with the new one — `admin.spec.ts` resets, then logs in from a second browser context with the new password. The reset path had coverage that it *returns* a new password; nothing proved the credential it returns works. Small, and the kind of gap only an end-to-end check closes: every layer below reports success either way. |
+| [#1024](https://github.com/AtalayaLabs/oxicloud/pull/1024) | — | dburman | security | +88 | `merged` | [Enoiko#157](https://github.com/Enoiko/enoiko/pull/157) | fix(tls): install `aws-lc-rs` as the process-wide rustls provider so outbound HTTPS and SMTP offer `X25519MLKEM768`. Real gap here — nothing installed a provider, so reqwest (OIDC, WOPI, webhooks, GeoIP), lettre and ureq fell back to `ring` and offered classical groups only. **S3 was never affected**: `aws-smithy-http-client` enables `prefer-post-quantum` itself, so the SDK has offered the hybrid group all along; `sqlx` keeps `ring` and stays classical. Two amendments on pick: the `install_default()` result is logged to `audit` instead of discarded (a posture control that fails open must say so), and the call sits before `main`'s PDF-child dispatch so "no TLS client precedes the provider" holds by construction. Also corrected `docs/architecture/cryptographic-posture.md`, which called outbound TLS posture "not in this repository" — true of inbound, false of outbound. |
 | [#1022](https://github.com/AtalayaLabs/oxicloud/pull/1022) | — | Pldnwlf | security | +6284 | `merged` | [Enoiko#137](https://github.com/Enoiko/enoiko/pull/137) | fix: hardening pass (authz, OIDC, WOPI, uploads, parsing) — see 7 |
 | [#1013](https://github.com/AtalayaLabs/oxicloud/pull/1013) | [#910](https://github.com/AtalayaLabs/oxicloud/issues/910) | Pldnwlf | authz | +231 | `merged` | [Enoiko#139](https://github.com/Enoiko/enoiko/pull/139) | fix(folders): refuse cyclic moves, require Delete for cross-drive moves (#910) |
 | [#1002](https://github.com/AtalayaLabs/oxicloud/pull/1002) | — | Pldnwlf | authz | +156 | `merged` | [Enoiko#140](https://github.com/Enoiko/enoiko/pull/140) | fix(groups): include Internal group in caller_group_ids |
