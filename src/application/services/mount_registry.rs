@@ -195,6 +195,18 @@ impl MountRegistry {
                     continue;
                 }
             };
+            // The path stays in the log.
+            if let Some(path) = rec.config.get("path").and_then(|p| p.as_str())
+                && !tokio::fs::metadata(path).await.is_ok_and(|m| m.is_dir())
+            {
+                tracing::error!(
+                    target: "oxicloud::external_mounts",
+                    mount_id = %rec.mount_folder_id,
+                    name = %rec.name,
+                    path,
+                    "mount directory is missing, the mount answers 503 until it is back"
+                );
+            }
             by_path.insert(path_key(rec.drive_id, &rec.mount_path), rec.mount_folder_id);
             by_folder.insert(
                 rec.mount_folder_id,
