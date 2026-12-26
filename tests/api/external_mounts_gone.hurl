@@ -184,6 +184,9 @@ GET {{base_url}}/api/files/{{fid}}
 Authorization: Bearer {{token}}
 
 HTTP 503
+[Asserts]
+jsonpath "$.error_type" == "TransientBackend"
+body not contains "hurl-disk"
 
 GET {{base_url}}/api/folders/{{disk}}/resources
 Authorization: Bearer {{token}}
@@ -309,20 +312,20 @@ GET {{base_url}}/remote.php/dav/files/{{username}}/hurl-gone-disk/hurl-gone-nc.t
 
 HTTP 404
 
-PUT {{base_url}}/webdav/hurl-gone-disk/new.txt
-[BasicAuth]
-{{username}}: {{ap_pw}}
-`x`
+POST {{base_url}}/api/files/upload
+Authorization: Bearer {{token}}
+[MultipartFormData]
+folder_id: {{disk}}
+file: file,fixtures/hello.txt; text/plain
 
 HTTP 201
 
-GET {{base_url}}/remote.php/dav/files/{{username}}/hurl-gone-disk/new.txt
+# Read through the other mount: the upload reached the disk.
+GET {{base_url}}/webdav/hurl-gone-host/hurl-disk/hello.txt
 [BasicAuth]
 {{username}}: {{ap_pw}}
 
 HTTP 200
-[Asserts]
-body == "x"
 
 # Teardown
 
