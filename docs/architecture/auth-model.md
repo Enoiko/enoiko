@@ -381,7 +381,7 @@ The endpoint responses are tuned per attacker model:
 
 In all four cases the real reason is recorded in the `audit` channel — operators see the truth; attackers see the same response.
 
-**Instance-wide policy stays visible** in every flow. `OXICLOUD_ENABLE_REGISTRATION=false`, OIDC-only mode, and SMTP-not-configured for email-only signup all return clear errors (403 / 503) — these are not per-user oracles, so hiding them would just frustrate legitimate users.
+**Instance-wide policy stays visible** in every flow. `OXICLOUD_DISABLE_REGISTRATION=true`, OIDC-only mode, and SMTP-not-configured for email-only signup all return clear errors (403 / 503) — these are not per-user oracles, so hiding them would just frustrate legitimate users.
 
 ## Security trade-offs
 

@@ -36,4 +36,4 @@ Permanent deletion decrements the blob reference count. If no other file points 
 
 Trash can be disabled via `OXICLOUD_ENABLE_TRASH=false`. When disabled, deletions are permanent.
 
-Retention is controlled by `OXICLOUD_TRASH_RETENTION_DAYS`.
+Items stay in the trash for 30 days. This is not configurable.
