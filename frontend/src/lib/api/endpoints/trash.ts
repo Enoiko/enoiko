@@ -4,7 +4,7 @@ import { getCsrfHeaders } from '$lib/api/csrf';
 import { t } from '$lib/i18n/index.svelte';
 import { fetchResourcePage, type ResourcePage, type ResourcePageOpts } from './resources';
 import type { TrashResourceItem } from '$lib/api/types';
-import type { TrashOrderBy } from '$lib/api/generated/openapi/types.gen';
+import type { ConflictPolicy, TrashOrderBy } from '$lib/api/generated/openapi/types.gen';
 
 // §7 part 3g: the axis is the generated `TrashOrderBy` union, so the
 // `'expires_at'` default below and every caller's `orderBy` are checked
@@ -95,8 +95,12 @@ export function remainingDaysBucket(value: number | string | null | undefined): 
 	return t('expiryBucket.later', 'Later');
 }
 
-export async function restoreTrashItem(trashId: string): Promise<void> {
-	const res = await apiFetch(`/api/trash/${trashId}/restore`, {
+/** `rename` restores as "name (2)" when the name is taken; `fail` rejects with a 409. */
+export async function restoreTrashItem(
+	trashId: string,
+	onConflict: ConflictPolicy = 'fail'
+): Promise<void> {
+	const res = await apiFetch(`/api/trash/${trashId}/restore?on_conflict=${onConflict}`, {
 		method: 'POST',
 		credentials: 'same-origin',
 		headers: { 'Content-Type': 'application/json', ...getCsrfHeaders() },

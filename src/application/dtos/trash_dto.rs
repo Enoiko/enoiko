@@ -7,6 +7,7 @@ use uuid::Uuid;
 use super::cursor::{CursorListResponse, CursorQuery, PageCursor};
 use super::grant_dto::{ResourceContentDto, ResourceTypeDto};
 use crate::domain::services::authorization::ResourceKind;
+use crate::domain::services::name_conflict::ConflictPolicy;
 
 /// DTO representing an item in the trash
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -160,6 +161,15 @@ pub struct TrashCursor {
 }
 
 impl PageCursor for TrashCursor {}
+
+/// Query parameters for `POST /api/trash/{id}/restore`.
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct RestoreTrashQuery {
+    /// What to do when the name is taken at the original location: `fail`
+    /// (default) or `rename`.
+    #[serde(default)]
+    pub on_conflict: ConflictPolicy,
+}
 
 /// Query parameters for `GET /api/trash/resources`.
 #[derive(Debug, Deserialize, IntoParams)]

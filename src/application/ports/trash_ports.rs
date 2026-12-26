@@ -2,6 +2,7 @@ use uuid::Uuid;
 
 use crate::application::dtos::trash_dto::TrashedItemDto;
 use crate::common::errors::Result;
+use crate::domain::services::name_conflict::ConflictPolicy;
 
 /// Port for trash-related use cases
 pub trait TrashUseCase: Send + Sync {
@@ -11,8 +12,14 @@ pub trait TrashUseCase: Send + Sync {
     /// Move a file or folder to trash
     async fn move_to_trash(&self, item_id: &str, item_type: &str, user_id: Uuid) -> Result<()>;
 
-    /// Restore an item from trash to its original location
-    async fn restore_item(&self, trash_id: &str, user_id: Uuid) -> Result<()>;
+    /// Restore an item from trash to its original location. `on_conflict`
+    /// decides what happens when its name is taken there by now.
+    async fn restore_item(
+        &self,
+        trash_id: &str,
+        user_id: Uuid,
+        on_conflict: ConflictPolicy,
+    ) -> Result<()>;
 
     /// Permanently delete an item from trash
     async fn delete_permanently(&self, trash_id: &str, user_id: Uuid) -> Result<()>;

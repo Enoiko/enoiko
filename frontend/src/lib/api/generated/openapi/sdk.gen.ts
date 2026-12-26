@@ -3665,6 +3665,9 @@ export const deletePermanently = <ThrowOnError extends boolean = false>(options:
 
 /**
  * Restores an item from the trash to its original location
+ *
+ * When the name is taken there by now, the default answers 409;
+ * `on_conflict=rename` restores next to it as `name (2)`.
  */
 export const restoreFromTrash = <ThrowOnError extends boolean = false>(options: Options<RestoreFromTrashData, ThrowOnError>): RequestResult<RestoreFromTrashResponses, RestoreFromTrashErrors, ThrowOnError, 'data'> => (options.client ?? client).post<RestoreFromTrashResponses, RestoreFromTrashErrors, ThrowOnError, 'data'>({
     responseStyle: 'data',

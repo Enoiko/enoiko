@@ -17673,6 +17673,7 @@
           "trash"
         ],
         "summary": "Restores an item from the trash to its original location",
+        "description": "When the name is taken there by now, the default answers 409;\n`on_conflict=rename` restores next to it as `name (2)`.",
         "operationId": "restore_from_trash",
         "parameters": [
           {
@@ -17683,6 +17684,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "on_conflict",
+            "in": "query",
+            "description": "What to do when the name is taken at the original location: `fail`\n(default) or `rename`.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ConflictPolicy"
+            }
           }
         ],
         "responses": {
@@ -17692,6 +17702,26 @@
               "application/json": {
                 "schema": {
                   "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid on_conflict value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name is taken at the original location",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
                 }
               }
             }

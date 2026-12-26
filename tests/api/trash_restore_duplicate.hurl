@@ -171,8 +171,18 @@ orig_bar_id: jsonpath "$.id"
 
 
 # ─────────────────────────────────────────────────────────────
-# Step 9 — Trash the `bar` folder.
+# Step 9 — Trash the `bar` folder, with a subfolder in it.
 # ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/folders
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "name": "inner", "parent_id": "{{orig_bar_id}}" }
+
+HTTP 201
+[Captures]
+inner_id: jsonpath "$.id"
+
+
 DELETE {{base_url}}/api/folders/{{orig_bar_id}}
 Authorization: Bearer {{admin_token}}
 
@@ -205,6 +215,98 @@ HTTP 409
 [Asserts]
 jsonpath "$.error_type" == "AlreadyExists"
 jsonpath "$.status"     == "409 Conflict"
+
+
+# =============================================================
+# ── Case C: on_conflict=rename keeps both (#94) ──
+# =============================================================
+
+
+# An unknown policy is refused instead of falling back to a default.
+POST {{base_url}}/api/trash/{{orig_file_id}}/restore?on_conflict=replace
+Authorization: Bearer {{admin_token}}
+
+HTTP 400
+
+
+# ─────────────────────────────────────────────────────────────
+# Step 11a — The file comes back next to the live one.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/trash/{{orig_file_id}}/restore?on_conflict=rename
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+
+
+GET {{base_url}}/api/folders/{{work_folder_id}}/resources
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.items[?(@.resource.id=='{{orig_file_id}}')].resource.name" == "hello (2).txt"
+jsonpath "$.items[?(@.resource.id=='{{live_file_id}}')].resource.name" == "hello.txt"
+
+
+# ─────────────────────────────────────────────────────────────
+# Step 11b — Same for a folder. `bar (2)` is a live FILE, which no
+#            unique index reports, so the election must step over
+#            it. The subfolder trashed with `bar` returns under the
+#            new path.
+# ─────────────────────────────────────────────────────────────
+PUT {{base_url}}/api/files/{{live_file_id}}/rename
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "name": "bar (2)" }
+
+HTTP 200
+
+
+POST {{base_url}}/api/trash/{{orig_bar_id}}/restore?on_conflict=rename
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+
+
+GET {{base_url}}/api/folders/{{orig_bar_id}}
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.name" == "bar (3)"
+
+
+GET {{base_url}}/api/folders/{{inner_id}}
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$.path" endsWith "trd-root/bar (3)/inner"
+
+
+# ─────────────────────────────────────────────────────────────
+# Step 11c — The default refuses across kinds too: a file does not
+#            come back next to a folder of the same name.
+# ─────────────────────────────────────────────────────────────
+DELETE {{base_url}}/api/files/{{orig_file_id}}
+Authorization: Bearer {{admin_token}}
+
+HTTP 204
+
+
+PUT {{base_url}}/api/folders/{{live_bar_id}}/rename
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "name": "hello (2).txt" }
+
+HTTP 200
+
+
+POST {{base_url}}/api/trash/{{orig_file_id}}/restore
+Authorization: Bearer {{admin_token}}
+
+HTTP 409
+[Asserts]
+jsonpath "$.error_type" == "AlreadyExists"
 
 
 # ─────────────────────────────────────────────────────────────

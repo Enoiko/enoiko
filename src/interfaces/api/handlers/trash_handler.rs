@@ -5,7 +5,9 @@ use axum::response::IntoResponse;
 use serde_json::json;
 use tracing::{debug, error, instrument, warn};
 
-use crate::application::dtos::trash_dto::{TrashResourcesDto, TrashResourcesQuery};
+use crate::application::dtos::trash_dto::{
+    RestoreTrashQuery, TrashResourcesDto, TrashResourcesQuery,
+};
 use crate::application::ports::trash_ports::TrashUseCase;
 use crate::common::di::AppState;
 use crate::interfaces::api::etag::{if_none_match_matches, not_modified, with_cache_headers};
@@ -201,12 +203,17 @@ pub async fn move_folder_to_trash(
 }
 
 /// Restores an item from the trash to its original location
+///
+/// When the name is taken there by now, the default answers 409;
+/// `on_conflict=rename` restores next to it as `name (2)`.
 #[utoipa::path(
     post,
     path = "/api/trash/{id}/restore",
-    params(("id" = String, Path, description = "Trash item ID")),
+    params(("id" = String, Path, description = "Trash item ID"), RestoreTrashQuery),
     responses(
         (status = 200, body = Object, description = "Item restored from trash"),
+        (status = 400, description = "Invalid on_conflict value", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 409, description = "The name is taken at the original location", body = crate::interfaces::errors::ApiErrorBody),
         (status = 501, description = "Trash feature not enabled", body = crate::interfaces::errors::ApiErrorBody)
     ),
     tag = "trash"
@@ -216,6 +223,7 @@ pub async fn restore_from_trash(
     State(state): State<Arc<AppState>>,
     auth_user: AuthUser,
     Path(trash_id): Path<String>,
+    Query(query): Query<RestoreTrashQuery>,
 ) -> axum::response::Response {
     debug!("Request to restore item {} from trash", trash_id);
 
@@ -225,7 +233,9 @@ pub async fn restore_from_trash(
             return AppError::not_implemented("Trash feature is not enabled").into_response();
         }
     };
-    let result = trash_service.restore_item(&trash_id, auth_user.id).await;
+    let result = trash_service
+        .restore_item(&trash_id, auth_user.id, query.on_conflict)
+        .await;
 
     match result {
         Ok(_) => {

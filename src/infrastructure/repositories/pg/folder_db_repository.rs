@@ -851,6 +851,49 @@ impl FolderDbRepository {
     }
 }
 
+/// Un-trashes folder `$1` and everything that was trashed with it, on behalf
+/// of `$2`. See `restore_from_trash`.
+const RESTORE_FOLDER_SQL: &str = r#"
+WITH restore_root AS (
+    UPDATE storage.folders
+       SET is_trashed = FALSE,
+           trashed_at = NULL,
+           parent_id = COALESCE(original_parent_id, parent_id),
+           original_parent_id = NULL,
+           updated_at = NOW(),
+           updated_by = $2
+     WHERE id = $1::uuid AND is_trashed
+    RETURNING id, lpath
+),
+restore_descendant_folders AS (
+    UPDATE storage.folders f
+       SET is_trashed = FALSE,
+           trashed_at = NULL,
+           updated_at = NOW(),
+           updated_by = $2
+      FROM restore_root rr
+     WHERE f.lpath <@ rr.lpath
+       AND f.id != rr.id
+       AND f.is_trashed
+       AND f.original_parent_id IS NULL
+    RETURNING 1
+),
+restore_descendant_files AS (
+    UPDATE storage.files fi
+       SET is_trashed = FALSE,
+           trashed_at = NULL,
+           updated_at = NOW(),
+           updated_by = $2
+      FROM restore_root rr
+      JOIN storage.folders f ON f.lpath <@ rr.lpath
+     WHERE fi.folder_id = f.id
+       AND fi.is_trashed
+       AND fi.original_folder_id IS NULL
+    RETURNING 1
+)
+SELECT COUNT(*) FROM restore_root
+"#;
+
 impl FolderRepository for FolderDbRepository {
     async fn create_folder(
         &self,
@@ -1719,51 +1762,10 @@ impl FolderRepository for FolderDbRepository {
         // (caller_id). Restoration is "the caller restored this
         // subtree", regardless of who originally owned each row.
         let result = retry_on_deadlock("folders.restore", || {
-            sqlx::query_scalar::<_, i64>(
-                r#"
-                WITH restore_root AS (
-                    UPDATE storage.folders
-                       SET is_trashed = FALSE,
-                           trashed_at = NULL,
-                           parent_id = COALESCE(original_parent_id, parent_id),
-                           original_parent_id = NULL,
-                           updated_at = NOW(),
-                           updated_by = $2
-                     WHERE id = $1::uuid AND is_trashed
-                    RETURNING id, lpath
-                ),
-                restore_descendant_folders AS (
-                    UPDATE storage.folders f
-                       SET is_trashed = FALSE,
-                           trashed_at = NULL,
-                           updated_at = NOW(),
-                           updated_by = $2
-                      FROM restore_root rr
-                     WHERE f.lpath <@ rr.lpath
-                       AND f.id != rr.id
-                       AND f.is_trashed
-                       AND f.original_parent_id IS NULL
-                    RETURNING 1
-                ),
-                restore_descendant_files AS (
-                    UPDATE storage.files fi
-                       SET is_trashed = FALSE,
-                           trashed_at = NULL,
-                           updated_at = NOW(),
-                           updated_by = $2
-                      FROM restore_root rr
-                      JOIN storage.folders f ON f.lpath <@ rr.lpath
-                     WHERE fi.folder_id = f.id
-                       AND fi.is_trashed
-                       AND fi.original_folder_id IS NULL
-                    RETURNING 1
-                )
-                SELECT COUNT(*) FROM restore_root
-                "#,
-            )
-            .bind(folder_id)
-            .bind(caller_id)
-            .fetch_one(self.pool())
+            sqlx::query_scalar::<_, i64>(RESTORE_FOLDER_SQL)
+                .bind(folder_id)
+                .bind(caller_id)
+                .fetch_one(self.pool())
         })
         .await
         .map_err(|e| {
@@ -1794,6 +1796,93 @@ impl FolderRepository for FolderDbRepository {
         }
 
         Ok(())
+    }
+
+    async fn restore_from_trash_on_conflict(
+        &self,
+        folder_id: &str,
+        original_path: &str,
+        caller_id: Uuid,
+        on_conflict: ConflictPolicy,
+    ) -> Result<(), DomainError> {
+        let (name, parent): (String, Option<Uuid>) = sqlx::query_as(
+            "SELECT name, COALESCE(original_parent_id, parent_id)
+               FROM storage.folders
+              WHERE id = $1::uuid AND is_trashed",
+        )
+        .bind(folder_id)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(|e| DomainError::internal_error("FolderDb", format!("restore lookup: {e}")))?
+        .ok_or_else(|| DomainError::not_found("Folder", folder_id))?;
+        let Some(parent) = parent else {
+            return self
+                .restore_from_trash(folder_id, original_path, caller_id)
+                .await;
+        };
+
+        match on_conflict {
+            ConflictPolicy::Fail => {
+                // The unique indexes are per table, so a folder would come
+                // back next to a file of the same name.
+                let mut conn = self.pool().acquire().await.map_err(|e| {
+                    DomainError::internal_error("FolderDb", format!("acquire conn: {e}"))
+                })?;
+                if sibling_name_exists_in_other_table(&mut conn, parent, &name, NameKind::Folder)
+                    .await
+                    .map_err(|e| {
+                        DomainError::internal_error("FolderDb", format!("cross-table: {e}"))
+                    })?
+                {
+                    return Err(DomainError::already_exists(
+                        "Folder",
+                        "the original location already contains a file with the same name"
+                            .to_string(),
+                    ));
+                }
+                drop(conn);
+                self.restore_from_trash(folder_id, original_path, caller_id)
+                    .await
+            }
+            ConflictPolicy::Rename => {
+                let restored = elect_and_insert_in_tx(
+                    self.pool(),
+                    "folders.restore_on_conflict",
+                    "Folder",
+                    parent,
+                    &name,
+                    NameKind::Folder,
+                    |conn, candidate| {
+                        let folder_id = folder_id.to_string();
+                        Box::pin(async move {
+                            // A statement of its own: the rename cascades new
+                            // paths into the descendants that the restore
+                            // updates, and one statement cannot change a row
+                            // twice.
+                            sqlx::query(
+                                "UPDATE storage.folders SET name = $2
+                                  WHERE id = $1::uuid AND is_trashed AND name <> $2",
+                            )
+                            .bind(&folder_id)
+                            .bind(candidate)
+                            .execute(&mut *conn)
+                            .await?;
+                            let count: i64 = sqlx::query_scalar(RESTORE_FOLDER_SQL)
+                                .bind(&folder_id)
+                                .bind(caller_id)
+                                .fetch_one(&mut *conn)
+                                .await?;
+                            Ok(count)
+                        })
+                    },
+                )
+                .await?;
+                if restored == 0 {
+                    return Err(DomainError::not_found("Folder", folder_id));
+                }
+                Ok(())
+            }
+        }
     }
 
     async fn list_file_ids_in_subtree(&self, folder_id: &str) -> Result<Vec<String>, DomainError> {
