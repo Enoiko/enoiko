@@ -34,18 +34,20 @@ network, and no state in the instance.
 
 ```rust
 // raw host API: everything is async
-let a = host::call("links.disable", json!({ "user": uid }), Key("deprov:{uid}:links"))?;    // → CallId
-let b = host::call("shares.revoke_outgoing", json!({ "user": uid }), Key("deprov:{uid}:shares"))?;
+let a = host::call("links.disable", json!({ "user_id": uid }), Key("deprov:{uid}:links"))?;    // → CallId
+let b = host::call("grants.revoke", json!({ "filter": { "granted_by": uid, "types": ["file", "folder"] } }),
+                   Key("deprov:{uid}:shares"))?;
 let done = host::call_wait(&[a, b], Duration::from_secs(20))?;   // the two run in parallel
 match host::call_status(a)? { CallState::Done(r) => …, CallState::Failed(e) => …, _ => … }
 
 // SDK wrapper: looks synchronous
-let r = sdk::call("drive.transfer_personal", json!({ "user": uid, "to": to }),
+let r = sdk::call("items.move", json!({ "contents_of": { "type": "drive", "id": home },
+                                        "to": heir_root, "folder_name": "From Alice" }),
                   Key("deprov:{uid}:transfer"))?;          // = call + call_wait
-if r["files_moved"] == 0 { /* … */ }
+if r["moved"] == 0 { /* … */ }
 
 // or finish the run and be woken later, at a chosen priority
-let t = host::call("drive.transfer_personal", args, Key(…))?;
+let t = host::call("items.move", args, Key(…))?;
 host::wake_on(t, Priority(50), Tag("transfer-done"))?;
 // → a later `plugin.call_completed` run carries the call's result and the tag
 ```
@@ -150,7 +152,7 @@ cardinality is bounded by installed plugins:
 | `oxicloud_plugin_queue_depth{plugin}` | gauge | runs waiting |
 | `oxicloud_plugin_queue_bytes{plugin}` | gauge | payload bytes waiting |
 | `oxicloud_plugin_queue_wait_seconds{plugin}` | histogram | enqueue → start latency |
-| `oxicloud_plugin_blocked_seconds_total{plugin,reason}` | counter | time the head of the queue was ready but held back, by `reason = fuel / concurrency` |
+| `oxicloud_plugin_blocked_milliseconds_total{plugin,reason}` | counter | time the head of the queue was ready but held back, by `reason = fuel / concurrency` (milliseconds: the `metrics` crate's counters are integers, and whole seconds would lose every short wait) |
 | `oxicloud_plugin_fuel_level{plugin}` | gauge | current bucket level |
 | `oxicloud_plugin_run_fuel{plugin}` | histogram | fuel actually used per run |
 | `oxicloud_plugin_run_seconds{plugin}` | histogram | run duration |
@@ -260,13 +262,19 @@ a new name, a payload builder, and a service-side executor.
   `user.deactivated`, `user.reactivated`) are added by the SCIM work that
   builds on this plan; the durable queue here carries them like any other
   event.
-- **Actions:** `links.disable`, `shares.revoke_outgoing`,
-  `drive.transfer_personal`, `drive.reassign_owner`, `drive.remove_member`,
-  `user.delete`. Each action is one existing or new `_with_perms` service
-  method, executed with the plugin as caller (see below). Its validator
-  enforces the invariants that are never relaxed: never leave a drive
-  without an owner, never touch the instance Owner, and the recipient must
-  be an active internal user.
+- **Actions:** generic, not deprovisioning-shaped (decided 2026-12-22):
+  `grants.list` / `grants.set` / `grants.revoke` on any resource kind,
+  `items.move` (files and folders, across drives), and the reversible
+  `links.disable` / `links.enable`. "Remove a member", "hand a drive's
+  ownership over" and "revoke what they shared" are SDK compositions
+  (`wasm/enoiko-plugin-sdk/src/actions.rs`), not host actions. Handing a
+  personal drive over is moving its contents, not reclassifying the drive:
+  one path for every move, at the cost of time proportional to the number
+  of items. `user.delete` is still to come. Each write goes through the
+  same gated core a user's write does, executed with the plugin as caller
+  (see below), and the invariants are never relaxed: never leave a drive
+  without an owner, never touch the instance Owner or what it owns, and a
+  recipient is an active internal user.
 
 **Caller identity.** A plugin acts as a **service principal** distinct from
 any user (`Subject::Plugin(id)`). AuthZ treats it as holding exactly the
@@ -280,10 +288,10 @@ any single entry.**
 
 ```toml
 [permissions]
-"drive.transfer_personal" = { reason = "Hand a departed user's files to their manager", required = true }
-"links.disable"           = { reason = "Stop public links of departed users" }
-"user.delete"             = { reason = "Delete the account after retention" }
-"user.profile:read"       = { reason = "Look up the user's manager" }
+"items.move"         = { reason = "Hand a departed user's files to their manager", required = true }
+"grants.write:files" = { reason = "Remove a departed user from shared drives" }
+"links.disable"      = { reason = "Stop public links of departed users" }
+"user.profile:read"  = { reason = "Look up the user's manager" }
 ```
 
 - **Undeclared means unavailable:** calling it is refused, the same as a
@@ -355,8 +363,8 @@ ceiling** (`PluginConfig`, extended with `max_*`).
   effective `fuel_capacity` is raised to at least the effective `run_fuel`.
 - If an upgrade raises a recommendation, an existing override stays in
   force; the UI flags the change.
-- Overrides are stored the same way the per-plugin log retention override
-  already is.
+- Overrides are stored in `plugin.limit_overrides`, one row per key with
+  who set it, beside the grants (`decisions.rs`).
 
 ## Settings
 
@@ -454,13 +462,15 @@ enoiko (server)                                   enoiko plugin-worker (one per 
     need (memory mapping, futex, read/write on the open fds, clocks, exit).
     In particular **no `socket`, `connect`, `open*`, `execve` or `ptrace`**,
     so even native code in the worker cannot open the network or a file;
-  - **rlimits** on address space, CPU time and open files, as a backstop
-    under wasmtime's own memory and fuel limits;
+  - **rlimits** on core dumps, file size and open files, and the process
+    marked non-dumpable (no address-space or CPU-time limit: see step 4 of
+    the launch sequence);
   - a network namespace too, where the platform allows unprivileged user
     namespaces. Many container runtimes do not, which is why seccomp and
     Landlock carry the guarantee and the namespace is extra.
 
-  Candidate crates: `landlock`, `seccompiler` (from Firecracker) and `rlimit`.
+  Crates: `landlock`, `seccompiler` (from Firecracker), and `rustix` for
+  rlimits and `prctl`.
   No external tool such as `bwrap` or `nsjail`, so the Alpine image needs
   nothing new.
 - **macOS** gets the separate process, the empty environment, rlimits and
@@ -486,7 +496,8 @@ replacing the in-process runtime behind the same `PluginDispatchPort`):
    server; the other becomes the child's stdin and stdout. Passing it as
    stdio avoids `pre_exec` (unsafe, async-signal-safe code only) and any
    fd-inheritance tricks, since Rust marks every other fd close-on-exec.
-2. `tokio::process::Command` on **`/proc/self/exe`** on Linux, so the
+2. `std::process::Command` (the supervisor runs on the blocking pool) on
+   **`/proc/self/exe`** on Linux, so the
    worker is the exact binary that is running even if an upgrade replaced
    the file on disk; `current_exe()` elsewhere. The command is
    `plugin-worker`, with:
@@ -495,7 +506,8 @@ replacing the in-process runtime behind the same `PluginDispatchPort`):
    - stderr as a pipe, read by the server and forwarded into the plugin's
      log (worker panics and sandbox reports land there);
    - `process_group(0)`, so a kill reaches anything the worker spawned;
-   - `kill_on_drop(true)`.
+   - `--parent-pid <server pid>`, for the orphan check in step 3;
+   - and dropping the handle SIGKILLs the group and reaps the child.
 3. The server waits for `Ready` (below) with a deadline. A worker that
    reports a partial sandbox is killed unless partial sandboxing is
    allowed.
@@ -505,40 +517,76 @@ replacing the in-process runtime behind the same `PluginDispatchPort`):
 1. **Dispatched first in `main`**, ahead of the existing subcommand path,
    because that path loads `.env` into the environment. The worker loads no
    config, opens no database and initialises no file logging.
-2. `close_range(3, ~0)`, in case anything leaked through.
-3. `prctl(PR_SET_PDEATHSIG, SIGKILL)`, then a check that the parent has not
-   already gone (`getppid() != 1`), so a worker never outlives the server.
-4. rlimits: address space, CPU seconds, `RLIMIT_NOFILE` to the few fds it
-   holds, and `RLIMIT_CORE = 0`, so a crash never writes plugin memory to
-   disk.
-5. `prctl(PR_SET_NO_NEW_PRIVS)`, and drop all capabilities (a no-op as uid
-   1001 in the container, but not when someone runs the server as root).
+2. Close every fd above stderr (listed from `/proc/self/fd`), in case
+   anything leaked through.
+3. `prctl(PR_SET_PDEATHSIG, SIGKILL)`, then a check that the parent is
+   still the server, so a worker never outlives it. The check compares
+   `getppid()` with the `--parent-pid` the server passed, **not** with 1:
+   in the Docker image the server itself is PID 1.
+4. rlimits: `RLIMIT_NOFILE` to the few fds it holds, `RLIMIT_FSIZE = 0`,
+   `RLIMIT_CORE = 0`, and `PR_SET_DUMPABLE = 0`. The last is needed because
+   a piped `core_pattern` (systemd-coredump) ignores `RLIMIT_CORE`; it also
+   blocks ptrace from other processes of the same user. **No address-space
+   or CPU-time limit:** wasmtime reserves gigabytes of address space as
+   guard regions, and CPU time accumulates over a long-lived worker's whole
+   life. Memory is bounded by the plugin's page limit, time by the
+   watchdog.
+5. `prctl(PR_SET_NO_NEW_PRIVS)`.
 6. Try `unshare(CLONE_NEWUSER | CLONE_NEWNET)`. Failure is recorded and
    tolerated, since the namespace is the extra layer.
+6b. Drop all capabilities: AFTER the unshare, because a new user namespace
+   grants a full capability set inside it. (Before it, too, this is a no-op
+   as uid 1001 in the container, but not when someone runs the server as
+   root.)
 7. **Landlock:** a ruleset handling every filesystem right, with no rules,
    then `restrict_self`. It must report fully enforced, or the sandbox is
    partial. This also blocks `/proc/<server-pid>/mem`, which matters
    because the worker runs as the same uid as the server.
-8. **seccomp** last, because the steps above need syscalls it removes. The
-   allowlist covers what wasmtime, Extism and the RPC loop need: memory
-   (`mmap`, `mprotect` including `PROT_EXEC` for the JIT, `munmap`),
-   signals (wasmtime traps out-of-bounds access through `SIGSEGV`
-   handlers: `rt_sigaction`, `sigaltstack`, `rt_sigreturn`), threads
-   (`clone` restricted to thread flags, `futex`, for Extism's timeout
-   thread), `read` / `write` / `poll` on the held fds, clocks, `getrandom`,
-   and exit. Everything else is `KILL_PROCESS`. The exact list is
-   **established by tracing**, not guesswork: run the test plugins with the
-   filter in log mode (`SECCOMP_RET_LOG`) and collect what is used. That
-   list is pinned in a test, so a wasmtime upgrade that needs a new syscall
-   fails CI rather than production.
+8. **seccomp** last, because the steps above need syscalls it removes.
+   Three stacked filters; the kernel applies the strictest answer:
+   - `clone3` and `memfd_create` → `ENOSYS`, so the caller falls back:
+     glibc to plain `clone` (whose flags seccomp CAN read), wasmtime to
+     eager memory initialisation instead of a memfd-backed image;
+   - every syscall that names a path (`open*`, `access`, `faccessat*`) →
+     `EACCES`. wasmtime's parallel compiler asks std for the CPU count, and
+     std reads cgroup files to answer; it copes with a refusal. Landlock
+     refuses every open anyway, and the `access` family is here because
+     Landlock does not cover it;
+   - the allowlist for what wasmtime, Extism and the RPC loop need: memory
+     (`mmap`, `mprotect` including `PROT_EXEC` for the JIT, `munmap`,
+     `madvise`, `membarrier`), signals (wasmtime traps out-of-bounds access
+     through `SIGSEGV` handlers: `rt_sigaction`, `sigaltstack`,
+     `rt_sigreturn`), threads (`clone` only with `CLONE_THREAD`, `futex`,
+     `prctl` only for `PR_SET_NAME`), `read` / `write` / `poll` on the held
+     fds, clocks, `getrandom`, and exit. Everything else — `socket`,
+     `execve`, `fork`, `ptrace`, `kill` — is `KILL_PROCESS`.
+
+   seccompiler calls `prctl(PR_SET_NO_NEW_PRIVS)` before each install, so
+   the allowlist goes on last. The list was **established by tracing**
+   (`strace -f` over the fixtures under the real filter) and is pinned by
+   `tests/plugin_worker.rs`, which runs every fixture in a real worker: a
+   wasmtime upgrade that needs a new syscall fails CI rather than
+   production. That test also kills workers that try to open a socket,
+   start a program or fork (`--self-test`, compiled into test builds only).
+   **Not yet traced: the musl build** the Docker image and release binaries
+   use. musl may reach for different syscalls than glibc; if it does, the
+   worker is killed and plugins fail closed with `seccomp_violation` in the
+   audit log, never run unsandboxed. CI should run `tests/plugin_worker.rs`
+   on the musl target.
 9. Send `Ready { protocol, sandbox: { landlock, seccomp, netns, … } }`.
 
 **Then the conversation** (length-prefixed JSON frames, a protocol version
-in `Ready`, every frame size-capped):
+in `Ready`, every frame size-capped before allocation —
+`worker/protocol.rs`):
 
-- `Load { wasm, wasm_hash, limits }` → the worker checks the hash and
-  compiles **in memory**: wasmtime's on-disk cache is unavailable, so a
-  worker compiles once per start → `Loaded | Rejected(reason)`.
+- `Load { plugin_id, wasm, required_exports, limits }` → the worker
+  compiles **in memory**: wasmtime's on-disk cache is disabled, since it
+  would be a file access → `Loaded { outcome }`. A worker compiles once per
+  start; the stdio socket needs no hash check.
+
+  **Step 0 as built** speaks only the v0 subset: `Load` / `Loaded`,
+  `Invoke` / `Invoked { outcome, logs }` (one event handler, no host
+  calls), `Shutdown`. `Run` and `HostCall` below arrive with step 2.
 - `Run { delivery_id, event, payload, settings, limits }` → the plugin
   executes. Each host call becomes a `HostCall { … }` frame, and the worker
   blocks until the server's `HostResult`. The run ends with
@@ -548,7 +596,17 @@ in `Ready`, every frame size-capped):
 
 **Watchdog:** the server, not the worker, enforces the run's wall-clock
 limit. When it passes, the server SIGKILLs the process group, records the
-run as `run_timeout`, and starts a fresh worker for the next run.
+run as `run_timeout`, and starts a fresh worker for the next run. In step 0
+the server's deadline is the plugin timeout plus 2 s: Extism's own timeout
+normally fires first inside the worker and comes back as an ordinary
+`Timeout`, and the server's deadline catches a worker wedged too hard for
+that.
+
+**Pool (step 0):** up to `OXICLOUD_PLUGIN_WORKERS_PER_PLUGIN` (default 2)
+idle workers per plugin stay warm; a burst beyond that starts extra workers
+that exit when done, and idle ones stop after
+`OXICLOUD_PLUGIN_CACHE_IDLE_TTL_SECS`. The startup log reports the sandbox
+once (`plugin worker sandbox complete`, or why it is not).
 
 ### Defence in depth inside the worker
 
@@ -635,19 +693,271 @@ about what is repeated, skipped or resumed.
 0. Process isolation: the worker, RPC, Linux sandbox, supervision and the
    fail-closed check, with v0 plugins moved onto it unchanged. **Then**
    enable the `plugins` feature in the default build (Rust ≥ 1.97 in the
-   Dockerfile and `rust-version`).
+   Dockerfile and `rust-version`). **Done**: `worker/` and `tests/plugin_worker.rs`; the Docker
+   image builds on `rust:1.100-alpine3.24`. Not yet built: crash back-off
+   and auto-disable (they need the durable queue, step 1).
 1. Durable queue, outbox enqueue, retries and delivery states, with v0
    handlers moved onto it (behaviour unchanged apart from retries).
+   **Done**: `plugin.deliveries`, `delivery_queue.rs` (claim with lease and
+   `SKIP LOCKED`, `enqueue_in_tx` for the outbox), `delivery_runner.rs`
+   (round-robin across plugins, `max_concurrent_invocations` cap, lease
+   recovery), admin `GET …/deliveries` and `POST …/{id}/retry|cancel`.
+   v0 producers dispatch after their own commit, so they enqueue in a
+   transaction of their own; a crash in that gap loses the event, as before.
+   Producers added from here on (the SCIM lifecycle events) use
+   `enqueue_in_tx`. A disabled plugin's deliveries wait until it is
+   re-enabled; a removed plugin's are cancelled. The admin queue view (UI)
+   comes with step 3.
 2. Async calls: call rows, `call` / `call_status` / `call_wait` /
    `call_cancel`, idempotency keys, `wake_on` / `wake_cancel`,
-   `plugin.call_completed`, and `Subject::Plugin`. Then the SDK's
-   sync-looking wrappers.
+   `plugin.call_completed`. Then the SDK's sync-looking wrappers.
+   **Done**: ABI v1 (`oxicloud:host:v1`; v0 plugins load unchanged, and
+   `plugin.call_completed` needs v1). Each host call is one JSON string in
+   and one out; the worker forwards it to the server mid-invocation
+   (`HostCall` / `HostResult` frames) and decides nothing. The server side,
+   `host_calls.rs`, binds every request to the run's plugin id, so another
+   plugin's call id answers `not_found`. `plugin.calls` holds the rows: the
+   idempotency key is unique per plugin, the same key with a different
+   request is refused, and a key lives as long as its row
+   (`OXICLOUD_PLUGIN_CALL_RETENTION_DAYS`, 30). A call's completion and a
+   `wake_on` both lock the call row, so the `plugin.call_completed`
+   delivery is queued in the completing transaction exactly once.
+   `call_wait` is capped by the run's deadline, and the worker deadline
+   covers the whole run, host calls included. Recovery fails a call whose
+   lease expired as `interrupted` (it may or may not have taken effect) and
+   starts a pending call nobody picked up. The SDK is
+   `wasm/enoiko-plugin-sdk` (`call_sync`, `all`); the `calls` fixture runs
+   the whole script, and the only actions so far are `test.echo`,
+   `test.sleep` and `test.fail` (builds with `test_utils`).
+   **Moved to step 6: `Subject::Plugin`.** `Subject` variants are
+   UUID-keyed and backed by a `CHECK` constraint, while plugin ids are
+   reverse-DNS strings, so the principal needs a schema decision of its
+   own. Nothing before step 6 authorizes a plugin action against a
+   resource, so nothing needs it sooner.
 3. Scheduling: per-plugin priority queue, fuel budget, metrics, rollups,
    and the fuel-starvation and stuck-delivery alerts.
+   **Done**: a subscription may carry a priority
+   (`{ event, priority }`, 0–100, default 50; ABI ≥ 1), which its
+   deliveries take. Every run is metered (`run_fuel`, default 1e9) and
+   ends as `fuel_exhausted` when it runs out. `scheduler.rs` holds one
+   in-memory bucket per plugin: a run reserves `run_fuel` and the unused
+   part is refunded, so the bucket gates on the worst case and charges
+   the real cost. The bucket is per process, which is fine while one
+   process runs the deliveries. The runner records why the head of each
+   queue waited (fuel vs a concurrency slot), and `queue_monitor.rs`
+   samples the gauges, writes `plugin.queue_rollups` once a minute and
+   opens or resolves `plugin.alerts`. A fuel-starved alert carries the
+   ideal, suggested and ceiling rates and the covered share. It is
+   **capped** when the ideal is above the ceiling and the plugin already
+   has the ceiling, and it resolves only after a full clear window. Admins
+   get an in-app `plugin_alert` notification on open and on resolve. The
+   admin plugin dialog shows the queue, both charts, the alerts and the
+   deliveries with retry and cancel. Wording that shows the capped number
+   alone is pinned against in `pluginAlerts.test.ts` and
+   `useNotifications.test.ts`.
+
+   Enabling fuel exposed a sandbox bug: mimalloc names a new arena with
+   `prctl(PR_SET_VMA, …)`, which the allowlist killed. The worker now
+   answers it with `EINVAL`, pinned by
+   `the_sandbox_refuses_mimalloc_naming_an_arena_without_killing`.
+
+   **Not built yet:**
+   - The thresholds (50 % of 15 min, p95 300 s) are constants.
+   - (One-click apply landed in step 5.)
+   - The email and webhook channels, and the dashboard advisory flag.
+   - Rollups and alerts are pruned after 30 days by the monitor's own
+     loop, not by a registered job.
 4. Permissions: manifest, grants, upgrade hold, consent UI.
+   **Done**: `[permissions]` entries are `{ reason, required }`, ABI ≥ 1
+   only (v0 still answers `permissions_not_empty`), and a name must be in
+   `KNOWN_PERMISSIONS` (`plugin_ports.rs`), which `ActionRegistry`
+   checks at registration, so the list cannot drift from the actions.
+   Only the `test.*` actions exist so far. `user.profile:read` waits for
+   the first lookup that honours it, because a grant that changes nothing
+   would mislead the admin.
+   - **Grants** live in `plugin.grants`, one row per decision with who made
+     it. No row means *undecided*, which counts as denied. `host_calls`
+     reads the row on every `call`, after checking the manifest
+     declaration, so a revocation refuses the very next call, even one
+     reusing an idempotency key. Both refusals are `permission_denied`,
+     with audit `plugin.permission_denied` (`not_declared` /
+     `denied_by_admin`). An unknown action can never be declared, so it is
+     refused the same way.
+   - The manager keeps a copy of the grants (`decisions.rs`, loaded before
+     the delivery runner starts) to decide **active** = enabled and every
+     `required` permission granted. Dispatch and the runner use active, not
+     enabled.
+   - **Upgrade** = installing an installed id at another version; the same
+     version is still `IdExists`. A held version waits in
+     `.held/{id}/` and survives a restart. Approving re-reads and
+     re-probes what is on disk. An upgrade activated while one is held
+     discards the held one, because it was judged against the replaced
+     version. Removing a plugin forgets its grants, and a fresh install
+     clears any left by a directory deleted by hand.
+   - **Instance default:** `OXICLOUD_PLUGIN_UPGRADE_MODE`. The per-plugin
+     override is in `plugin.upgrade_modes`.
+   - **UI:** the plugin dialog's permissions panel, with grant switches,
+     the held upgrade's approve-with-choices and reject, and the mode. It
+     opens on its own after an install that needs a decision, which makes
+     it the consent screen. The table shows "Needs permissions" for an
+     enabled plugin that is not active.
+
+   **Not built yet:**
+   - (Capped limits on the consent screen landed in step 5.)
+   - A Hurl pin: the plugin admin routes have none yet, and these tests
+     live in `manager_test.rs` and `host_calls_test.rs`.
+   - Copying a new version over a plugin's directory by hand bypasses the
+     hold. It loads at the next start with its new permissions undecided.
 5. Limits and settings.
+   **Done**: `[limits]` and `[settings]` are ABI ≥ 1 only (a v0 manifest
+   with either answers `section_needs_newer_abi`, because an old host would
+   ignore them silently).
+   - **Limits** (`limits.rs`): `resolve` gives each key's default,
+     recommendation, override, ceiling and effective value, and whether it
+     is `capped` or `below_recommendation`. Ceilings are
+     `OXICLOUD_PLUGIN_LIMIT_MAX_*`, except refill
+     (`OXICLOUD_PLUGIN_FUEL_REFILL_MAX_PER_S`, from step 3) and
+     `max_concurrent` (the instance's `OXICLOUD_PLUGIN_MAX_CONCURRENT_INVOCATIONS`).
+     A probe at install uses the recommendations, so a plugin that needs
+     more memory than the default is not refused for want of it.
+   - **Where each limit bites.** Memory, run fuel and run timeout go into
+     the run's `PluginConfig`, and a warm worker loaded with other limits is
+     dropped rather than reused, so a change applies from the next run.
+     Refill, capacity and `max_concurrent` are published to the scheduler,
+     which reconfigures the existing bucket. A run refunds exactly what it
+     reserved, even if the limits changed while it ran. `max_inflight` is
+     counted in the INSERT of the call, so it holds across instances. A
+     retried call (same key) is not new and is never refused by it.
+     `action_timeout_ms` is stored on the call (`plugin.calls.timeout_ms`),
+     because a call outlives its run and recovery may execute it elsewhere.
+     It replaced the fixed 300 s. The failure code is `action_timeout`.
+   - **Settings** (`settings.rs`): the schema is checked at install, and a
+     value at every write. User and group ids are checked to exist, and a
+     user or group field cannot have a default, because an id means nothing
+     on another instance. A stored value that an upgrade's schema refuses
+     is kept but not used (`stored_invalid`), and the default applies. The
+     run reads its settings through the `settings` host op, fixed when the
+     run starts (SDK `settings()` / `settings_as::<T>()`).
+   - **UI:** the plugin dialog has a settings form rendered from the schema
+     and a limits panel. A capped limit shows the value asked for, the
+     ceiling and the setting that raises it. Because the dialog opens after
+     an install that needs consent, this also covers capped limits on the
+     consent screen. The fuel alert has "Set refill to …", which is
+     labelled a partial fix when capped.
+   - Audit: `plugin.limits_changed`, `plugin.settings_changed` (keys only,
+     never values).
+
+   **Not built yet:**
+   - A user or group field takes an id typed into a text box. A picker
+     needs a principal search the admin pages do not have yet.
+   - The alert thresholds are still constants, not per-plugin.
+   - No Hurl pin for the two routes; the cover is `manager_test.rs`,
+     `host_calls_test.rs` and `plugin_worker.rs`.
 6. Deprovisioning actions. Their events (`user.deactivated`, …) arrive with
-   the SCIM work that builds on this (Enoiko/enoiko#99). The runtime tests
+   the SCIM work that builds on this (Enoiko/enoiko#99).
+   **Done:** `links.disable` / `links.enable`, `grants.list` /
+   `grants.set` / `grants.revoke`, `items.move`
+   (`application/services/plugin_actions.rs`). A first cut had
+   deprovisioning-specific actions (`shares.revoke_outgoing`,
+   `drive.remove_member`, `drive.reassign_owner`, a planned
+   `drive.transfer_personal`); they were replaced by these before release,
+   and live on as SDK compositions with the same names.
+   - **Permissions are per kind of data, not per action.** `grants.read:*`
+     and `grants.write:*` come as `:files` (files, folders, drives) and
+     `:pim` (calendars, address books, playlists), and `items.move`. What a
+     call needs is computed from its arguments (`PluginAction::required`):
+     a revoke filter over folders and playlists needs both write
+     permissions. Garbage arguments need every permission the action can
+     use, so a bad call is never cheaper to make than a good one. The
+     admin page flags `grants.write:*` and `items.move` as broad
+     (`BROAD_PERMISSIONS`): they reach data no single user consented to.
+   - **The principal.** A plugin is not a user and is not a `Subject`. The
+     plan's `Subject::Plugin` became a capability check instead: the
+     engine's grants say who may read a resource, but a plugin's authority
+     is the permissions it was granted, which no resource row can express.
+     The service re-checks them at EXECUTION (`PluginGrantPort`), because
+     the host's check at submission is from before the call ran, and a
+     revocation in between must win (`plugin.action_denied`,
+     `not_granted_at_execution`). Where a service records a caller it gets
+     the plugin's actor id: a v8 UUID from BLAKE3 of `plugin:<id>`, stable,
+     never a user's. It goes into `granted_by` and audit `by`, and into the
+     author columns (`created_by`, `updated_by`, `content_modified_by`),
+     which reference `auth.principals` rather than `auth.users`
+     (`migrations/20261225160000_principals.sql`). A principal is a user
+     (a row kept by triggers on `auth.users`) or a plugin (registered by
+     the manager as it loads, and by the action service before its first
+     write; retired, never deleted, on uninstall, so history keeps the
+     name). A plugin is never put in `auth.users`: every query that lists,
+     counts, searches or authenticates users would then have to remember
+     to exclude it. The UI resolves authors through
+     `GET /api/principals/{id}`, which applies the user-profile rule to a
+     user and shows a plugin to internal callers only. A first cut recorded
+     NULL for a plugin, which showed its work as by nobody.
+     `plugin.action_executed` (with `plugin_id` and `actor_id`) is the line
+     that ties the services' lines back.
+   - **One write path.** A plugin's grant write goes through
+     `GrantWriteService`, which runs the same policy check as every
+     `/api/grants` door (`DriveManagementService::refuse_grant_by_policy`),
+     then the drive service's guards for drive grants, then live-session
+     eviction on revoke. Its moves and folder creates take the same path
+     as a user's (`check_move_as`, `move_file_checked`,
+     `move_folder_checked`, `create_folder_native`) with
+     `MoveAuth::Granted`, which skips only the caller's own grant checks:
+     drive root, cross-drive policy, quota, bus and audit all still apply.
+   - **Invariants, whatever was granted:** the instance Owner is never a
+     target, as a subject or a `granted_by`; what it owns (directly or
+     through its drive) is never granted out, listed or moved
+     (`owner_protected`). Revoking someone else's access to it is allowed,
+     since that only narrows who reads it. A recipient is an active internal
+     user or an existing group. The drive service's last-owner and
+     personal-drive guards still apply (the admin bypass skips only the
+     per-drive `Manage` check, and `forbid_owner_role_change`, which is
+     about non-admin callers). A calendar's, address book's or playlist's
+     Owner grant is fixed (`pim_owner_fixed`): those carry an `owner_id`
+     too, and a grant change alone would leave the two disagreeing. Tokens
+     are not grants to `grants.*`; links are `links.*`.
+   - **Bulk calls are bounded and keep going.** A revoke filter or a move
+     covers at most one page (500 grants, 200 items). A per-item refusal
+     (the last owner, a name taken, the quota) is reported and the rest go
+     on; an outage fails the call. A revoke filter pages with `after` /
+     `next`, so a grant the host kept is not matched again: without the
+     cursor, enough kept grants would stall a plugin on the same page.
+   - **Re-execution is safe.** `items.move` with `folder_name` reuses the
+     folder if it is already there, and skips an item already in place, so
+     a call recovered at startup does the rest instead of a second copy.
+   - **Two grant holes this work found were closed upstream first.**
+     `DELETE /api/grants/{id}` on a drive grant deleted the row before the
+     drive service could refuse it, and `PUT /api/grants/role` skipped the
+     drive policies. AtalayaLabs/OxiCloud fixed both
+     (`refuse_grant_by_policy`, `remove_member` authorising before it
+     deletes) before this branch landed, so it uses those fixes rather than
+     its own. The pins stay: `tests/api/drives_membership.hurl` and
+     `tests/api/drive_policies.hurl`.
+   - **A disabled link is reversible.** Its token grants MOVE to
+     `storage.disabled_link_grants` (same id, role and expiry), and the
+     link is stamped `disabled_at`, in one transaction. The access check is
+     untouched (the hottest query in the system, so no filter there); the
+     token landing and visit counter skip disabled links. The reverse
+     cascade that deletes a link when its last token grant goes
+     (20260801000001) now skips disabled links. Without that guard,
+     disabling deleted the link, and the FK took the stash with it. The
+     round-trip test caught it.
+   - **Startup.** Actions run on services DI builds after the plugin host,
+     so they are installed through `PluginActionsSlot`. Until then nothing
+     executes and the runner does not start. Otherwise a call recovered at
+     startup would fail permanently as `unknown_action`.
+
+   **Not built yet:**
+   - `user.delete`: irreversible, so it comes in a separate change with its
+     own review.
+   - Handing over calendars, address books and playlists (their
+     `owner_id`), and a way to list drives and folders: a plugin learns a
+     personal drive's id from `grants.list` (`types = ["drive"]`), and moves
+     its contents without listing them.
+   - `user.profile:read` and the `deprovision` test fixture.
+   - A disabled link is absent from its owner's "shared by me" list, which
+     reads the grants. That is fine for a departed user, but an admin view
+     of disabled links does not exist yet. The runtime tests
    use a `deprovision` feature of `wasm/enoiko-plugin-hello` (the seventh
    fixture, on the pinned toolchain). The real deprovisioning plugin is a
    first-party plugin in its own repository (§ First-party plugins).
@@ -708,7 +1018,12 @@ about what is repeated, skipped or resumed.
 - **Where does the plugin SDK live?** In the server repo, versioned with the
   ABI it implements, or in the plugins repo, next to its main consumer.
   Either way, an ABI change then spans two repositories and needs
-  coordinated releases.
+  coordinated releases. *For now* it is `wasm/enoiko-plugin-sdk` in the
+  server repo, so the ABI and its SDK change in one commit while v1 is
+  still moving; it moves (or is published) when the plugins repo exists.
+- **Extism, for now.** It meters fuel, which step 3 needs, and the ABI is
+  plain JSON strings, so leaving it later does not change what a plugin
+  sees.
 
 - **The deprovisioning grace period needs a delay.** Suggestion: bring the
   `timer.after` action forward into v1. It is just a call that completes

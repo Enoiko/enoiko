@@ -1015,14 +1015,84 @@ export function deleteOpsBanner(id: string): Promise<void> {
 
 // ── Plugins ─────────────────────────────────────────────────────────────
 
+export type PluginGrant = 'granted' | 'denied' | 'undecided';
+export type PluginUpgradeMode = 'hold' | 'apply_denied';
+
+/** One declared permission and the admin's decision (`undecided` = denied). */
+export interface PluginPermission {
+	name: string;
+	reason: string;
+	required: boolean;
+	grant: PluginGrant;
+	/** Reaches every user's data (`grants.write:*`, `items.move`): the page warns. */
+	broad: boolean;
+}
+
+export interface PluginHeldUpgrade {
+	version: string;
+	/** Only what the running version does not declare. */
+	new_permissions: PluginPermission[];
+}
+
 export interface PluginInfo {
 	id: string;
 	name: string;
 	version?: string;
+	/** The admin's switch. */
 	enabled: boolean;
+	/** Events reach it: enabled and every required permission granted. */
+	active?: boolean;
 	description?: string;
 	abi?: string | number;
 	subscriptions?: string[];
+	permissions?: PluginPermission[];
+	missing_required?: string[];
+	held_upgrade?: PluginHeldUpgrade | null;
+	upgrade_mode_override?: PluginUpgradeMode | null;
+	upgrade_mode?: PluginUpgradeMode;
+	limits?: PluginLimit[];
+	settings?: PluginSetting[];
+}
+
+export type PluginLimitKey =
+	| 'memory_pages'
+	| 'run_fuel'
+	| 'run_timeout_ms'
+	| 'action_timeout_ms'
+	| 'fuel_refill_per_s'
+	| 'fuel_capacity'
+	| 'max_concurrent'
+	| 'max_inflight';
+
+/** One limit: override > recommendation > default, capped at the ceiling. */
+export interface PluginLimit {
+	key: PluginLimitKey;
+	default: number;
+	recommended: number | null;
+	override: number | null;
+	ceiling: number;
+	effective: number;
+	/** What was asked for is above the ceiling: `effective` is too low. */
+	capped: boolean;
+	/** The environment variable that raises the ceiling. */
+	ceiling_setting: string;
+	below_recommendation: boolean;
+}
+
+export type PluginSettingType = 'string' | 'integer' | 'boolean' | 'choice' | 'user' | 'group';
+export type PluginSettingValue = string | number | boolean | null;
+
+/** One `[settings]` field, rendered as a form control (never plugin markup). */
+export interface PluginSetting {
+	key: string;
+	type: PluginSettingType;
+	label: string;
+	options: string[];
+	default: PluginSettingValue;
+	value: PluginSettingValue;
+	is_set: boolean;
+	/** The stored value no longer fits (an upgrade changed the field). */
+	stored_invalid: boolean;
 }
 
 export interface PluginRetention {
@@ -1082,6 +1152,64 @@ export function setPluginEnabled(id: string, enabled: boolean): Promise<void> {
 	return mutate(`/api/admin/plugins/${encodeURIComponent(id)}/enabled`, 'PUT', { enabled });
 }
 
+async function putPluginJson(url: string, method: string, body?: unknown): Promise<PluginInfo> {
+	const res = await apiFetch(url, {
+		method,
+		credentials: 'same-origin',
+		headers: { ...JSON_HEADERS, ...getCsrfHeaders() },
+		body: body === undefined ? undefined : JSON.stringify(body)
+	});
+	if (!res.ok) throw await apiErrorFromResponse(res);
+	return (await res.json()) as PluginInfo;
+}
+
+const pluginUrl = (id: string) => `/api/admin/plugins/${encodeURIComponent(id)}`;
+
+/** Grant or deny one declared permission; effective on the plugin's next call. */
+export function setPluginPermission(
+	id: string,
+	permission: string,
+	granted: boolean
+): Promise<PluginInfo> {
+	return putPluginJson(`${pluginUrl(id)}/permissions/${encodeURIComponent(permission)}`, 'PUT', {
+		granted
+	});
+}
+
+/** Activate the held upgrade, granting `grant` and denying its other new permissions. */
+export function approvePluginUpgrade(id: string, grant: string[]): Promise<PluginInfo> {
+	return putPluginJson(`${pluginUrl(id)}/upgrade/approve`, 'POST', { grant });
+}
+
+/** Discard the held upgrade; the running version stays. */
+export function rejectPluginUpgrade(id: string): Promise<PluginInfo> {
+	return putPluginJson(`${pluginUrl(id)}/upgrade/reject`, 'POST');
+}
+
+/** `null` returns the plugin to the instance default. */
+export function setPluginUpgradeMode(
+	id: string,
+	mode: PluginUpgradeMode | null
+): Promise<PluginInfo> {
+	return putPluginJson(`${pluginUrl(id)}/upgrade-mode`, 'PUT', { mode });
+}
+
+/** Override limits; `null` drops an override. Keys left out are unchanged. */
+export function setPluginLimits(
+	id: string,
+	limits: Partial<Record<PluginLimitKey, number | null>>
+): Promise<PluginInfo> {
+	return putPluginJson(`${pluginUrl(id)}/limits`, 'PUT', { limits });
+}
+
+/** Set settings values; `null` returns a field to its default. */
+export function setPluginSettings(
+	id: string,
+	settings: Record<string, PluginSettingValue>
+): Promise<PluginInfo> {
+	return putPluginJson(`${pluginUrl(id)}/settings`, 'PUT', { settings });
+}
+
 export function deletePlugin(id: string): Promise<void> {
 	return mutate(`/api/admin/plugins/${encodeURIComponent(id)}`, 'DELETE');
 }
@@ -1117,6 +1245,136 @@ export function getPluginLogs(
 	return apiJson<PluginLogPage>(`/api/admin/plugins/${encodeURIComponent(id)}/logs?${params}`, {
 		credentials: 'same-origin'
 	});
+}
+
+// ── Plugin queue: deliveries, scheduling, alerts ────────────────────────────
+// Hand-declared: the plugin admin routes are not in the OpenAPI spec (the
+// same as the log and retention routes above). Shapes mirror
+// `PluginDeliveryDto` and `plugin_ports::{QueueStatus, QueueRollup,
+// PluginAlert}`.
+
+export type PluginDeliveryState =
+	'queued' | 'running' | 'done' | 'retrying' | 'stuck' | 'cancelled';
+
+export interface PluginDelivery {
+	id: string;
+	event: string;
+	invocation_id: string;
+	user_id: string | null;
+	state: PluginDeliveryState;
+	priority: number;
+	attempts: number;
+	max_attempts: number;
+	next_attempt_at: string;
+	last_reason: string | null;
+	last_error: string | null;
+	created_at: string;
+	finished_at: string | null;
+}
+
+export function listPluginDeliveries(
+	id: string,
+	opts: { state?: PluginDeliveryState; limit?: number } = {}
+): Promise<PluginDelivery[]> {
+	const params = new URLSearchParams();
+	params.set('limit', String(opts.limit ?? 50));
+	if (opts.state) params.set('state', opts.state);
+	return apiJson<PluginDelivery[]>(
+		`/api/admin/plugins/${encodeURIComponent(id)}/deliveries?${params}`,
+		{ credentials: 'same-origin' }
+	);
+}
+
+/** Run a stuck or retrying delivery again now, with a fresh attempt budget. */
+export function retryPluginDelivery(id: string, deliveryId: string): Promise<void> {
+	return mutate(
+		`/api/admin/plugins/${encodeURIComponent(id)}/deliveries/${encodeURIComponent(deliveryId)}/retry`,
+		'POST'
+	);
+}
+
+/** Cancel an unfinished delivery that is not running. */
+export function cancelPluginDelivery(id: string, deliveryId: string): Promise<void> {
+	return mutate(
+		`/api/admin/plugins/${encodeURIComponent(id)}/deliveries/${encodeURIComponent(deliveryId)}/cancel`,
+		'POST'
+	);
+}
+
+export interface PluginQueueStatus {
+	depth: number;
+	bytes: number;
+	running: number;
+	stuck: number;
+	oldest_ready_wait_s: number;
+	fuel_level: number;
+	run_fuel: number;
+	fuel_capacity: number;
+	fuel_refill_per_s: number;
+	fuel_refill_max_per_s: number;
+	/** `fuel` | `concurrency` while the head is held back. */
+	blocked: string | null;
+}
+
+export function getPluginQueue(id: string): Promise<PluginQueueStatus> {
+	return apiJson<PluginQueueStatus>(`/api/admin/plugins/${encodeURIComponent(id)}/queue`, {
+		credentials: 'same-origin'
+	});
+}
+
+export interface PluginQueueRollup {
+	minute: string;
+	max_depth: number;
+	max_bytes: number;
+	wait_p50_ms: number | null;
+	wait_p95_ms: number | null;
+	fuel_blocked_ms: number;
+	concurrency_blocked_ms: number;
+	runs: number;
+	fuel_used: number;
+	enqueued: number;
+}
+
+export function getPluginRollups(id: string, minutes = 360): Promise<PluginQueueRollup[]> {
+	return apiJson<PluginQueueRollup[]>(
+		`/api/admin/plugins/${encodeURIComponent(id)}/rollups?minutes=${minutes}`,
+		{ credentials: 'same-origin' }
+	);
+}
+
+export interface PluginAlertDetail {
+	ideal_refill_per_s?: number | null;
+	suggested_refill_per_s?: number | null;
+	ceiling_refill_per_s?: number | null;
+	current_refill_per_s?: number | null;
+	coverage_pct?: number | null;
+	fuel_blocked_ratio?: number | null;
+	ceiling_setting?: string;
+	reason?: string;
+}
+
+export interface PluginAlert {
+	id: string;
+	plugin_id: string;
+	kind: 'fuel_starved' | 'delivery_stuck';
+	state: 'open' | 'capped' | 'resolved';
+	delivery_id: string | null;
+	detail: PluginAlertDetail;
+	opened_at: string;
+	updated_at: string;
+	resolved_at: string | null;
+}
+
+/** One plugin's alerts, or every plugin's when `id` is omitted. */
+export function listPluginAlerts(
+	id?: string,
+	opts: { includeResolved?: boolean } = {}
+): Promise<PluginAlert[]> {
+	const base = id
+		? `/api/admin/plugins/${encodeURIComponent(id)}/alerts`
+		: '/api/admin/plugins/alerts';
+	const q = opts.includeResolved ? '?include_resolved=true' : '';
+	return apiJson<PluginAlert[]>(`${base}${q}`, { credentials: 'same-origin' });
 }
 
 // ── External file mounts ────────────────────────────────────────────────────

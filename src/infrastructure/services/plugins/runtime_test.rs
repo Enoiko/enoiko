@@ -7,6 +7,7 @@
 use std::time::{Duration, Instant};
 
 use super::ExtismPluginManager;
+use super::executor::InProcessExecutor;
 use super::manifest;
 use super::runtime::{InvokeOutcome, PluginRuntime};
 use crate::application::ports::plugin_ports::event_export_name;
@@ -108,7 +109,7 @@ fn rejects_wrong_abi() {
     assert!(
         matches!(
             rt.check_loadable(&cfg(), &[]),
-            InvokeOutcome::AbiMismatch { got: 1 }
+            InvokeOutcome::AbiMismatch { got: 99 }
         ),
         "wrong-abi plugin should be rejected at load"
     );
@@ -156,9 +157,14 @@ fn contains_a_panicking_plugin() {
 
 #[test]
 fn enforces_timeout() {
+    // Fuel to spare, so the clock is what stops it.
+    let cfg = PluginConfig {
+        run_fuel: u64::MAX / 2,
+        ..cfg()
+    };
     let rt = PluginRuntime::new("com.example.sleep", fixture("sleep.wasm"));
     let start = Instant::now();
-    let result = rt.invoke(&cfg(), "on_file_uploaded", "inv", &file_uploaded_input());
+    let result = rt.invoke(&cfg, "on_file_uploaded", "inv", &file_uploaded_input());
     let elapsed = start.elapsed();
 
     assert!(
@@ -241,7 +247,8 @@ subscribe = {subscribe_toml}
         ),
     )
     .unwrap();
-    let manager = ExtismPluginManager::load_from_dir(cfg(), tmp.path());
+    let manager =
+        ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
     (tmp, manager)
 }
 
@@ -324,7 +331,7 @@ fn manifest_rejects_unknown_field() {
 
 #[test]
 fn manifest_rejects_abi_mismatch() {
-    let toml = VALID_MANIFEST.replace("abi = 0", "abi = 1");
+    let toml = VALID_MANIFEST.replace("abi = 0", "abi = 99");
     assert_eq!(
         manifest::parse_and_validate(&toml).unwrap_err().reason(),
         "abi_mismatch"
@@ -346,5 +353,177 @@ fn manifest_rejects_nonempty_permissions() {
     assert_eq!(
         manifest::parse_and_validate(&toml).unwrap_err().reason(),
         "permissions_not_empty"
+    );
+}
+
+/// `VALID_MANIFEST` at ABI 1 with `perms` appended under `[permissions]`.
+fn v1_with_permissions(perms: &str) -> String {
+    format!(
+        "{}\n[permissions]\n{perms}\n",
+        VALID_MANIFEST.replace("abi = 0", "abi = 1")
+    )
+}
+
+#[test]
+fn a_v1_manifest_declares_permissions_with_reasons() {
+    let m = manifest::parse_and_validate(&v1_with_permissions(
+        "\"test.echo\" = { reason = \"say hi\", required = true }\n\"test.sleep\" = { reason = \"wait\" }",
+    ))
+    .expect("valid");
+    let echo = &m.permissions["test.echo"];
+    assert_eq!(echo.reason, "say hi");
+    assert!(echo.required);
+    assert!(
+        !m.permissions["test.sleep"].required,
+        "required defaults to false"
+    );
+}
+
+#[test]
+fn manifest_rejects_bad_permissions() {
+    for (perms, reason) in [
+        // Only what exists can be declared.
+        (
+            "\"files.read_all\" = { reason = \"x\" }",
+            "unknown_permission",
+        ),
+        // The admin must be told why.
+        (
+            "\"test.echo\" = { reason = \"  \" }",
+            "permission_needs_reason",
+        ),
+        ("\"test.echo\" = \"yes\"", "bad_permission"),
+        (
+            "\"test.echo\" = { reason = \"x\", scope = \"all\" }",
+            "bad_permission",
+        ),
+    ] {
+        assert_eq!(
+            manifest::parse_and_validate(&v1_with_permissions(perms))
+                .unwrap_err()
+                .reason(),
+            reason,
+            "{perms}"
+        );
+    }
+}
+
+#[test]
+fn a_v0_manifest_still_may_not_declare_permissions() {
+    // v0 predates permissions: even a well-formed entry is refused with the
+    // reason v0 always gave, not a new one.
+    let toml = format!("{VALID_MANIFEST}\n[permissions]\n\"test.echo\" = {{ reason = \"x\" }}\n");
+    assert_eq!(
+        manifest::parse_and_validate(&toml).unwrap_err().reason(),
+        "permissions_not_empty"
+    );
+}
+
+#[test]
+fn a_v1_manifest_recommends_limits_and_declares_settings() {
+    let toml = format!(
+        "{}\n[limits]\nrun_fuel = 5000\n\n[settings]\nwho = {{ type = \"user\", label = \"Who\" }}\n",
+        VALID_MANIFEST.replace("abi = 0", "abi = 1")
+    );
+    let m = manifest::parse_and_validate(&toml).expect("valid");
+    assert_eq!(m.limits.get("run_fuel"), Some(&5000));
+    assert!(m.settings.contains_key("who"));
+}
+
+#[test]
+fn manifest_rejects_bad_limits_and_settings() {
+    let v1 = VALID_MANIFEST.replace("abi = 0", "abi = 1");
+    for (extra, reason) in [
+        ("[limits]\nno_such = 1", "unknown_limit"),
+        ("[limits]\nrun_fuel = 0", "bad_limit"),
+        ("[limits]\nrun_fuel = \"lots\"", "bad_limit"),
+        (
+            "[settings]\nx = { type = \"html\", label = \"X\" }",
+            "bad_setting",
+        ),
+    ] {
+        let toml = format!("{v1}\n{extra}\n");
+        assert_eq!(
+            manifest::parse_and_validate(&toml).unwrap_err().reason(),
+            reason,
+            "{extra}"
+        );
+    }
+    // v0 has neither section: an old host would ignore them silently.
+    for extra in [
+        "[limits]\nrun_fuel = 5",
+        "[settings]\nx = { type = \"string\", label = \"X\" }",
+    ] {
+        let toml = format!("{VALID_MANIFEST}\n{extra}\n");
+        assert_eq!(
+            manifest::parse_and_validate(&toml).unwrap_err().reason(),
+            "section_needs_newer_abi"
+        );
+    }
+}
+
+#[test]
+fn a_run_stops_when_its_fuel_is_spent() {
+    // The compute budget per run: a spinning plugin with little fuel ends
+    // `fuel_exhausted` long before its wall-clock timeout.
+    let cfg = PluginConfig {
+        run_fuel: 10_000_000,
+        invocation_timeout_ms: 10_000,
+        ..cfg()
+    };
+    let rt = PluginRuntime::new("com.example.sleep", fixture("sleep.wasm"));
+    let start = Instant::now();
+    let result = rt.invoke(&cfg, "on_file_uploaded", "inv", &file_uploaded_input());
+    assert_eq!(result.outcome, InvokeOutcome::FuelExhausted);
+    assert_eq!(result.outcome.reason(), "fuel_exhausted");
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn a_run_reports_the_fuel_it_used() {
+    // The scheduler charges the bucket with this and refunds the rest.
+    let rt = PluginRuntime::new("com.example.hello", fixture("hello.wasm"));
+    let result = rt.invoke(&cfg(), "on_file_uploaded", "inv", &file_uploaded_input());
+    assert_eq!(result.outcome, InvokeOutcome::Ok);
+    assert!(result.fuel_used > 0);
+    assert!(result.fuel_used < cfg().run_fuel);
+}
+
+#[test]
+fn manifest_subscriptions_carry_a_priority() {
+    let toml = VALID_MANIFEST.replace("abi = 0", "abi = 1").replace(
+        "subscribe = [\"file.uploaded\"]",
+        "subscribe = [{ event = \"file.uploaded\", priority = 80 }, \"user.login\"]",
+    );
+    let m = manifest::parse_and_validate(&toml).expect("valid");
+    let p = m.events.priorities();
+    assert_eq!(p["file.uploaded"], 80);
+    assert_eq!(p["user.login"], manifest::DEFAULT_PRIORITY);
+}
+
+#[test]
+fn manifest_rejects_bad_subscriptions() {
+    let v1 = VALID_MANIFEST.replace("abi = 0", "abi = 1");
+    let bad = |sub: &str| {
+        manifest::parse_and_validate(&v1.replace("subscribe = [\"file.uploaded\"]", sub))
+            .unwrap_err()
+            .reason()
+    };
+    assert_eq!(
+        bad("subscribe = [{ event = \"file.uploaded\", priority = 101 }]"),
+        "bad_priority"
+    );
+    assert_eq!(
+        bad("subscribe = [\"file.uploaded\", \"file.uploaded\"]"),
+        "duplicate_event"
+    );
+    // A ranked entry is v1 syntax.
+    let v0 = VALID_MANIFEST.replace(
+        "subscribe = [\"file.uploaded\"]",
+        "subscribe = [{ event = \"file.uploaded\", priority = 60 }]",
+    );
+    assert_eq!(
+        manifest::parse_and_validate(&v0).unwrap_err().reason(),
+        "event_needs_newer_abi"
     );
 }

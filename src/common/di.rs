@@ -1140,11 +1140,18 @@ impl AppServiceFactory {
     /// `#[cfg(feature = "plugins")]` is confined to this body. Both are `None`
     /// when the feature is off or `OXICLOUD_ENABLE_PLUGINS` is false.
     #[allow(clippy::type_complexity)]
+    #[cfg_attr(not(feature = "plugins"), allow(unused_variables))]
     fn create_plugin_ports(
         &self,
+        maintenance_pool: &Arc<PgPool>,
     ) -> (
         Option<Arc<dyn crate::application::ports::plugin_ports::PluginDispatchPort>>,
         Option<Arc<dyn crate::application::ports::plugin_ports::PluginManagementPort>>,
+        // Hands plugin alerts the notification service, which DI builds
+        // later; `None` when plugins are off.
+        Option<PluginNotifierSlot>,
+        // Installs the plugin actions once the services they run on exist.
+        Option<PluginActionsSlot>,
     ) {
         #[cfg(feature = "plugins")]
         {
@@ -1164,12 +1171,122 @@ impl AppServiceFactory {
                     plugin_config.log_dir = Some(self.config.storage_path.join(".plugin-logs"));
                 }
 
-                let manager = Arc::new(
+                // Report the worker sandbox once, before any plugin loads, so
+                // an operator sees what isolation plugins get (and why they
+                // will be refused, when it is incomplete) at startup rather
+                // than at the first event.
+                use crate::infrastructure::services::plugins::worker::supervisor::probe_sandbox;
+                match probe_sandbox(&plugin_config) {
+                    Ok(report) if report.is_complete() => tracing::info!(
+                        target: "oxicloud::plugins",
+                        sandbox = %report.summary(),
+                        "plugin worker sandbox complete"
+                    ),
+                    Ok(report) if plugin_config.allow_partial_sandbox => tracing::warn!(
+                        target: "oxicloud::plugins",
+                        sandbox = %report.summary(),
+                        "plugin worker sandbox is PARTIAL; plugins run anyway \
+                         (OXICLOUD_PLUGINS_ALLOW_PARTIAL_SANDBOX=true)"
+                    ),
+                    Ok(report) => tracing::error!(
+                        target: "oxicloud::plugins",
+                        sandbox = %report.summary(),
+                        "plugin worker sandbox is incomplete: plugins will be \
+                         refused. Set OXICLOUD_PLUGINS_ALLOW_PARTIAL_SANDBOX=true \
+                         to run them with the isolation available"
+                    ),
+                    Err(e) => tracing::error!(
+                        target: "oxicloud::plugins",
+                        error = %e,
+                        "plugin worker failed to start: plugins will fail"
+                    ),
+                }
+
+                use crate::infrastructure::services::plugins::delivery_queue::{
+                    PgDeliveryQueue, RetryPolicy,
+                };
+                // Events become durable deliveries (`plugin.deliveries`),
+                // drained by the runner below with retries. Background work:
+                // the maintenance pool.
+                let queue = Arc::new(PgDeliveryQueue::new(
+                    maintenance_pool.clone(),
+                    RetryPolicy {
+                        max_attempts: plugin_config.max_attempts.max(1) as i32,
+                        ..RetryPolicy::default()
+                    },
+                ));
+                let max_concurrent = plugin_config.max_concurrent_invocations;
+                let delivery_retention_days = plugin_config.delivery_retention_days;
+                let call_retention_days = plugin_config.call_retention_days;
+                let monitor = Arc::new(
+                    crate::infrastructure::services::plugins::queue_monitor::PluginMonitor::new(
+                        maintenance_pool.clone(),
+                        queue.clone(),
+                        plugin_config.clone(),
+                    ),
+                );
+
+                let mut manager =
                     crate::infrastructure::services::plugins::ExtismPluginManager::load_from_dir(
                         plugin_config,
                         &dir,
+                        // Every plugin runs in a sandboxed worker process;
+                        // there is no in-process mode in production.
+                        crate::infrastructure::services::plugins::worker::supervisor::WorkerExecutor::factory(),
+                    );
+                manager.set_delivery_queue(queue.clone());
+                // Host calls (ABI v1). The actions run on services DI builds
+                // later, so they are installed through `PluginActionsSlot`;
+                // until then nothing executes and the runner does not start.
+                let calls = Arc::new(
+                    crate::infrastructure::services::plugins::host_calls::PluginCallService::new_pending(
+                        maintenance_pool.clone(),
+                        queue.clone(),
                     ),
                 );
+                calls.start_recovery();
+                manager.set_call_service(calls.clone());
+                manager.set_monitor(monitor.clone());
+                manager.set_decision_store(Arc::new(
+                    crate::infrastructure::services::plugins::decisions::PgDecisionStore::new(
+                        maintenance_pool.clone(),
+                    ),
+                ));
+                manager.set_principal_registry(Arc::new(
+                    crate::infrastructure::repositories::pg::principal_pg_repository::PrincipalPgRepository::new(
+                        maintenance_pool.clone(),
+                    ),
+                ));
+                let manager = Arc::new(manager);
+                // Grants first, then deliveries: until they load nothing is
+                // granted, so a plugin with a required permission would sit
+                // inactive. If loading fails the runner starts anyway, still
+                // with nothing granted, which fails closed.
+                {
+                    let runner =
+                        crate::infrastructure::services::plugins::delivery_runner::DeliveryRunner::new(
+                            queue.clone(),
+                            manager.clone(),
+                            monitor.clone(),
+                            max_concurrent,
+                        );
+                    let manager = manager.clone();
+                    let calls = calls.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = manager.load_grants().await {
+                            tracing::error!(
+                                target: "oxicloud::plugins",
+                                error = %e,
+                                "loading plugin permission grants failed; none are granted"
+                            );
+                        }
+                        // And the actions: a run started before they are
+                        // installed would have its calls refused.
+                        calls.wait_ready().await;
+                        runner.start();
+                    });
+                }
+                monitor.start();
                 tracing::info!(
                     target: "oxicloud::plugins",
                     loaded = manager.loaded_count(),
@@ -1190,6 +1307,8 @@ impl AppServiceFactory {
                     management.clone(),
                     6, // hours between sweeps
                 )
+                .with_delivery_retention(queue, delivery_retention_days)
+                .with_call_retention(calls.clone(), call_retention_days)
                 .start();
 
                 // Periodic idle-eviction of cached compiled modules: frees the
@@ -1206,10 +1325,56 @@ impl AppServiceFactory {
                     });
                 }
 
-                return (Some(dispatch), Some(management));
+                let slot: PluginNotifierSlot =
+                    Box::new(move |notifier| monitor.set_notifier(notifier));
+                let grants_pool = maintenance_pool.clone();
+                let actions_slot: PluginActionsSlot = Box::new(move |deps| {
+                    use crate::application::services::plugin_actions::{
+                        PluginActionDeps, PluginActionService,
+                    };
+                    let svc = PluginActionService::new(PluginActionDeps {
+                        grants: Arc::new(
+                            crate::infrastructure::services::plugins::decisions::PgDecisionStore::new(
+                                grants_pool.clone(),
+                            ),
+                        ),
+                        principals: Arc::new(
+                            crate::infrastructure::repositories::pg::principal_pg_repository::PrincipalPgRepository::new(
+                                grants_pool,
+                            ),
+                        ),
+                        shares: deps.shares,
+                        authz: deps.authz,
+                        grant_writes: deps.grant_writes,
+                        drive_repo: deps.drive_repo,
+                        users: deps.users,
+                        groups: deps.groups,
+                        files: deps.files,
+                        file_reads: deps.file_reads,
+                        folders: deps.folders,
+                    });
+                    // Builds with `test_utils` also get the `test.*` actions
+                    // the suites call.
+                    #[cfg(feature = "test_utils")]
+                    let mut registry =
+                        crate::infrastructure::services::plugins::host_calls::test_actions::registry();
+                    #[cfg(not(feature = "test_utils"))]
+                    let mut registry =
+                        crate::infrastructure::services::plugins::host_calls::ActionRegistry::default();
+                    for action in svc.actions() {
+                        registry.register(action);
+                    }
+                    calls.install_actions(registry);
+                });
+                return (
+                    Some(dispatch),
+                    Some(management),
+                    Some(slot),
+                    Some(actions_slot),
+                );
             }
         }
-        (None, None)
+        (None, None, None, None)
     }
 
     /// Creates the audio metadata service (extracts ID3 tags from audio files)
@@ -2353,7 +2518,8 @@ impl AppServiceFactory {
         // auth-services wiring below) and the management port (stored on
         // AppState for the admin API). Created once so plugins load exactly once
         // regardless of how many events they observe.
-        let (plugin_dispatch, plugin_management) = self.create_plugin_ports();
+        let (plugin_dispatch, plugin_management, plugin_notifier_slot, plugin_actions_slot) =
+            self.create_plugin_ports(&maintenance_pool);
 
         // 4. Application services (with trash + authz already wired)
         // External mount registry + router. Built before the application
@@ -3427,6 +3593,10 @@ impl AppServiceFactory {
             ),
         );
             app_state.notification_service = Some(notification_service.clone());
+            // Plugin alerts notify every admin through it.
+            if let Some(slot) = plugin_notifier_slot {
+                slot(notification_service.clone());
+            }
 
             // Retention sweep — daily; deletes read notifications
             // older than OXICLOUD_NOTIFICATIONS_RETENTION_DAYS. Same
@@ -4622,6 +4792,30 @@ impl AppServiceFactory {
             });
         }
 
+        // Plugin actions run on services built above; installing them is
+        // what lets the delivery runner start (`PluginCallService::wait_ready`).
+        if let Some(slot) = plugin_actions_slot {
+            slot(PluginActionInputs {
+                shares: Arc::new(
+                    crate::infrastructure::repositories::pg::SharePgRepository::new(pool.clone()),
+                ),
+                authz: authorization.clone(),
+                grant_writes: Arc::new(app_state.grant_writes()),
+                drive_repo: app_state.drive_repo.clone(),
+                users: Arc::new(
+                    crate::infrastructure::repositories::pg::UserPgRepository::new(pool.clone()),
+                ),
+                groups: Arc::new(
+                    crate::infrastructure::repositories::pg::SubjectGroupPgRepository::new(
+                        pool.clone(),
+                    ),
+                ),
+                files: app_state.applications.file_management_service.clone(),
+                file_reads: app_state.repositories.file_read_repository.clone(),
+                folders: app_state.applications.folder_service.clone(),
+            });
+        }
+
         Ok(app_state)
     }
 }
@@ -5165,6 +5359,38 @@ pub struct AppState {
 // All AppState construction is done via struct literal in build_app_state().
 
 impl AppState {
+    /// The grant write path every door shares (`grant_write_service.rs`):
+    /// drive policies, drive guards and live-session eviction, for a caller
+    /// already authorized.
+    pub fn grant_writes(
+        &self,
+    ) -> crate::application::services::grant_write_service::GrantWriteService {
+        crate::application::services::grant_write_service::GrantWriteService::new(
+            self.authorization.clone(),
+            self.drive_management_service.clone(),
+            self.bus.clone(),
+        )
+    }
+
+    /// Who an author id is (`principal_service.rs`). `None` without a
+    /// database or auth, where there are no authors to name.
+    pub fn principals(
+        &self,
+    ) -> Option<crate::application::services::principal_service::PrincipalService> {
+        let pool = self.db_pool.clone()?;
+        let auth = self.auth_service.as_ref()?;
+        Some(
+            crate::application::services::principal_service::PrincipalService::new(
+                Arc::new(
+                    crate::infrastructure::repositories::pg::principal_pg_repository::PrincipalPgRepository::new(
+                        pool,
+                    ),
+                ),
+                auth.auth_application_service.clone(),
+            ),
+        )
+    }
+
     /// True once a first admin exists. The flag is set by `/api/setup`; an
     /// admin or owner bootstrapped another way (OIDC admin group, CLI) counts
     /// too and pins the flag, so removing every admin later can't reopen
@@ -5557,3 +5783,27 @@ impl crate::application::ports::collab_ports::DocContentWriter for FileBlobDocCo
         Ok(new_hash)
     }
 }
+
+/// Hands the plugin queue monitor the notification service, once DI has
+/// built it (after the plugin subsystem).
+/// What the plugin actions run on, handed over once DI has built it.
+pub struct PluginActionInputs {
+    pub shares: Arc<crate::infrastructure::repositories::pg::SharePgRepository>,
+    pub authz: Arc<crate::infrastructure::services::pg_acl_engine::PgAclEngine>,
+    pub grant_writes: Arc<crate::application::services::grant_write_service::GrantWriteService>,
+    pub drive_repo: Arc<crate::infrastructure::repositories::pg::DrivePgRepository>,
+    pub users: Arc<crate::infrastructure::repositories::pg::UserPgRepository>,
+    pub groups: Arc<crate::infrastructure::repositories::pg::SubjectGroupPgRepository>,
+    pub files: Arc<crate::application::services::file_management_service::FileManagementService>,
+    pub file_reads: Arc<crate::infrastructure::repositories::pg::FileBlobReadRepository>,
+    pub folders: Arc<crate::application::services::folder_service::FolderService>,
+}
+
+/// Installs the plugin actions (`plugin_actions.rs`) on the call service.
+type PluginActionsSlot = Box<dyn FnOnce(PluginActionInputs) + Send>;
+
+type PluginNotifierSlot = Box<
+    dyn FnOnce(
+            Arc<crate::application::services::notification_application_service::NotificationApplicationService>,
+        ) + Send,
+>;

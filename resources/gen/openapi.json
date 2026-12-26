@@ -16210,6 +16210,69 @@
         }
       }
     },
+    "/api/principals/{id}": {
+      "get": {
+        "tags": [
+          "users"
+        ],
+        "operationId": "get_principal",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "An author id: `created_by`, `updated_by` or `content_modified_by`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A user the caller can see, or a plugin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrincipalDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such principal OR caller has no visibility (anti-enumeration: indistinguishable)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-caller rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-enoiko-policy": {
+          "principal": "user",
+          "role": null,
+          "scope": [
+            "sharing:ro"
+          ]
+        }
+      }
+    },
     "/api/recent/clear": {
       "delete": {
         "tags": [
@@ -24843,6 +24906,86 @@
           }
         }
       },
+      "PluginAlertPayload": {
+        "type": "object",
+        "description": "Payload of a [`kind::PLUGIN_ALERT`] notification.\n\nFor `fuel_starved`, the numbers let the bell say the whole truth: the\nideal refill rate, the instance ceiling, and — when the ceiling is below\nthe ideal — the share of the load the ceiling would cover.",
+        "required": [
+          "plugin_id",
+          "alert",
+          "state"
+        ],
+        "properties": {
+          "alert": {
+            "type": "string",
+            "description": "`fuel_starved` or `delivery_stuck`."
+          },
+          "ceiling_refill_per_s": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "coverage_pct": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "delivery_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "ideal_refill_per_s": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "plugin_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "description": "`open`, `capped` or `resolved`."
+          }
+        }
+      },
+      "PluginPrincipalDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "plugin_id",
+          "name",
+          "removed"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The plugin's actor id: the value its author columns hold."
+          },
+          "name": {
+            "type": "string",
+            "description": "The manifest name when the plugin last loaded."
+          },
+          "plugin_id": {
+            "type": "string",
+            "description": "The manifest id."
+          },
+          "removed": {
+            "type": "boolean",
+            "description": "Uninstalled since. Its past work still names it."
+          }
+        }
+      },
       "PolicyDefaultsImpactDto": {
         "type": "object",
         "description": "What changing a default would do, computed WITHOUT applying it.\n\nThe point of the whole feature: an admin sees the blast radius before\ncommitting, rather than discovering it in a compliance report afterwards.",
@@ -24993,6 +25136,55 @@
             "description": "Relative path where the kind mismatch occurs (NFC-normalized)."
           }
         }
+      },
+      "PrincipalDto": {
+        "oneOf": [
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/PublicUserDto",
+                "description": "Exactly what `GET /api/users/{id}` returns, under the same rule."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "user"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Exactly what `GET /api/users/{id}` returns, under the same rule."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/PluginPrincipalDto"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "plugin"
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "description": "The author behind an id from `created_by`, `updated_by` or\n`content_modified_by`: a person, or a plugin acting under its own\npermissions. Tagged by `kind`, so a client branches on it before reading\nthe rest."
       },
       "ProgressHeader": {
         "type": "object",

@@ -10,8 +10,9 @@ use axum::{
 use crate::application::dtos::drive_dto::DriveDto;
 use crate::application::dtos::grant_dto::{GrantDto, RoleDto, SubjectDto, SubjectTypeDto};
 use crate::application::dtos::plugin_dto::{
-    PluginInfoDto, PluginLogEntryDto, PluginLogPageDto, PluginLogQueryDto, PluginRetentionDto,
-    SetEnabledDto,
+    ApprovePluginUpgradeDto, PluginDeliveryDto, PluginDeliveryQueryDto, PluginInfoDto,
+    PluginLogEntryDto, PluginLogPageDto, PluginLogQueryDto, PluginRetentionDto, SetEnabledDto,
+    SetPluginLimitsDto, SetPluginPermissionDto, SetPluginSettingsDto, SetPluginUpgradeModeDto,
 };
 use crate::application::dtos::session_dto::SessionsPageDto;
 use crate::application::dtos::settings_dto::{
@@ -185,12 +186,41 @@ pub fn admin_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>> {
         )
         .route("/plugins/{id}/enabled", put(set_plugin_enabled))
         .route("/plugins/{id}", delete(delete_plugin))
+        // Permissions and upgrades (docs/plan/plugin-actions-and-permissions.md
+        // § Permissions).
+        .route(
+            "/plugins/{id}/permissions/{permission}",
+            put(set_plugin_permission),
+        )
+        .route(
+            "/plugins/{id}/upgrade/approve",
+            post(approve_plugin_upgrade),
+        )
+        .route("/plugins/{id}/upgrade/reject", post(reject_plugin_upgrade))
+        .route("/plugins/{id}/upgrade-mode", put(set_plugin_upgrade_mode))
+        .route("/plugins/{id}/limits", put(set_plugin_limits))
+        .route("/plugins/{id}/settings", put(set_plugin_settings))
         // Plugin logs + per-plugin retention
         .route("/plugins/{id}/logs", get(get_plugin_logs))
         .route("/plugins/{id}/logs", delete(clear_plugin_logs))
         .route("/plugins/{id}/logs/stream", get(stream_plugin_logs))
         .route("/plugins/{id}/retention", get(get_plugin_retention))
         .route("/plugins/{id}/retention", put(set_plugin_retention))
+        // The durable delivery queue: inspect, and retry or cancel what is stuck.
+        .route("/plugins/{id}/deliveries", get(list_plugin_deliveries))
+        .route(
+            "/plugins/{id}/deliveries/{delivery_id}/retry",
+            post(retry_plugin_delivery),
+        )
+        .route(
+            "/plugins/{id}/deliveries/{delivery_id}/cancel",
+            post(cancel_plugin_delivery),
+        )
+        // Scheduling: the live queue, its per-minute history, and alerts.
+        .route("/plugins/{id}/queue", get(get_plugin_queue))
+        .route("/plugins/{id}/rollups", get(get_plugin_rollups))
+        .route("/plugins/{id}/alerts", get(list_plugin_alerts))
+        .route("/plugins/alerts", get(list_all_plugin_alerts))
         // Search — operator flush of the shared moka results cache
         // (AuthZ audit #14, 2026-07-16). `invalidate_all()` semantics
         // touch every tenant, so this is admin-only. Lived at
@@ -2727,6 +2757,10 @@ fn map_mgmt_err(err: &PluginMgmtError) -> AppError {
         PluginMgmtError::Io(msg) => {
             AppError::internal_error(format!("Plugin operation failed: {msg}"))
         }
+        PluginMgmtError::NothingHeld => AppError::conflict("No upgrade is waiting for approval"),
+        PluginMgmtError::Invalid(why) => {
+            AppError::new(StatusCode::BAD_REQUEST, why.clone(), "InvalidValue")
+        }
     }
 }
 
@@ -2826,7 +2860,7 @@ pub async fn install_plugin(
         }
     };
 
-    match mgmt.install_bundle(bundle) {
+    match mgmt.install_bundle(bundle).await {
         Ok(info) => {
             tracing::info!(
                 target: "audit",
@@ -2858,7 +2892,7 @@ pub async fn delete_plugin(
 ) -> Result<impl IntoResponse, AppError> {
     let admin_id = auth_user.id;
     let mgmt = plugin_mgmt(&state)?;
-    mgmt.remove(&id).map_err(|e| map_mgmt_err(&e))?;
+    mgmt.remove(&id).await.map_err(|e| map_mgmt_err(&e))?;
 
     tracing::info!(
         target: "audit",
@@ -2872,6 +2906,100 @@ pub async fn delete_plugin(
         StatusCode::OK,
         Json(serde_json::json!({ "message": "Plugin removed", "id": id })),
     ))
+}
+
+/// PUT /api/admin/plugins/{id}/permissions/{permission} — grant or deny one
+/// declared permission. Takes effect on the plugin's next `call`.
+pub async fn set_plugin_permission(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthUser,
+    Path((id, permission)): Path<(String, String)>,
+    Json(dto): Json<SetPluginPermissionDto>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    let info = mgmt
+        .set_permission(&id, &permission, dto.granted, auth_user.id)
+        .await
+        .map_err(|e| map_mgmt_err(&e))?;
+    Ok(Json(PluginInfoDto::from(info)))
+}
+
+/// POST /api/admin/plugins/{id}/upgrade/approve — activate the held upgrade,
+/// granting the listed new permissions and denying the rest.
+pub async fn approve_plugin_upgrade(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthUser,
+    Path(id): Path<String>,
+    Json(dto): Json<ApprovePluginUpgradeDto>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    let info = mgmt
+        .approve_upgrade(&id, dto.grant, auth_user.id)
+        .await
+        .map_err(|e| map_mgmt_err(&e))?;
+    Ok(Json(PluginInfoDto::from(info)))
+}
+
+/// POST /api/admin/plugins/{id}/upgrade/reject — discard the held upgrade.
+pub async fn reject_plugin_upgrade(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthUser,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    let info = mgmt
+        .reject_upgrade(&id, auth_user.id)
+        .await
+        .map_err(|e| map_mgmt_err(&e))?;
+    Ok(Json(PluginInfoDto::from(info)))
+}
+
+/// PUT /api/admin/plugins/{id}/upgrade-mode — what an upgrade declaring a new
+/// permission does for this plugin (`null`: the instance default).
+pub async fn set_plugin_upgrade_mode(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthUser,
+    Path(id): Path<String>,
+    Json(dto): Json<SetPluginUpgradeModeDto>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    let info = mgmt
+        .set_upgrade_mode(&id, dto.mode, auth_user.id)
+        .await
+        .map_err(|e| map_mgmt_err(&e))?;
+    Ok(Json(PluginInfoDto::from(info)))
+}
+
+/// PUT /api/admin/plugins/{id}/limits — override limits (`null` drops one).
+/// A value above the instance ceiling is accepted and reported as capped.
+pub async fn set_plugin_limits(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthUser,
+    Path(id): Path<String>,
+    Json(dto): Json<SetPluginLimitsDto>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    let info = mgmt
+        .set_limits(&id, dto.limits, auth_user.id)
+        .await
+        .map_err(|e| map_mgmt_err(&e))?;
+    Ok(Json(PluginInfoDto::from(info)))
+}
+
+/// PUT /api/admin/plugins/{id}/settings — set settings values, checked
+/// against the plugin's schema (`null` returns a field to its default).
+pub async fn set_plugin_settings(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthUser,
+    Path(id): Path<String>,
+    Json(dto): Json<SetPluginSettingsDto>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    let info = mgmt
+        .set_settings(&id, dto.settings, auth_user.id)
+        .await
+        .map_err(|e| map_mgmt_err(&e))?;
+    Ok(Json(PluginInfoDto::from(info)))
 }
 
 /// GET /api/admin/plugins/{id}/logs — a filtered, paginated page of a plugin's
@@ -2958,6 +3086,123 @@ pub async fn stream_plugin_logs(
     });
 
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+/// GET /api/admin/plugins/{id}/deliveries — the plugin's event deliveries,
+/// newest first, optionally filtered by state.
+pub async fn list_plugin_deliveries(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<PluginDeliveryQueryDto>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    let deliveries: Vec<PluginDeliveryDto> = mgmt
+        .list_deliveries(&id, q.state, limit)
+        .await
+        .map_err(|e| map_mgmt_err(&e))?
+        .into_iter()
+        .map(PluginDeliveryDto::from)
+        .collect();
+    Ok(Json(deliveries))
+}
+
+/// GET /api/admin/plugins/{id}/queue — backlog, fuel bucket, and what holds
+/// the queue's head back.
+pub async fn get_plugin_queue(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    let status = mgmt.queue_status(&id).await.map_err(|e| map_mgmt_err(&e))?;
+    Ok(Json(status))
+}
+
+/// GET /api/admin/plugins/{id}/rollups — per-minute queue history.
+pub async fn get_plugin_rollups(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<crate::application::dtos::plugin_dto::PluginRollupQueryDto>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    let minutes = q.minutes.unwrap_or(360).clamp(1, 43_200);
+    let rollups = mgmt
+        .queue_rollups(&id, minutes)
+        .await
+        .map_err(|e| map_mgmt_err(&e))?;
+    Ok(Json(rollups))
+}
+
+/// GET /api/admin/plugins/{id}/alerts — one plugin's alerts.
+pub async fn list_plugin_alerts(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<crate::application::dtos::plugin_dto::PluginAlertQueryDto>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    let alerts = mgmt
+        .alerts(Some(&id), q.include_resolved.unwrap_or(false))
+        .await
+        .map_err(|e| map_mgmt_err(&e))?;
+    Ok(Json(alerts))
+}
+
+/// GET /api/admin/plugins/alerts — every plugin's alerts: the dashboard's
+/// advisory flag.
+pub async fn list_all_plugin_alerts(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<crate::application::dtos::plugin_dto::PluginAlertQueryDto>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    let alerts = mgmt
+        .alerts(None, q.include_resolved.unwrap_or(false))
+        .await
+        .map_err(|e| map_mgmt_err(&e))?;
+    Ok(Json(alerts))
+}
+
+/// POST /api/admin/plugins/{id}/deliveries/{delivery_id}/retry — run a stuck
+/// or retrying delivery again now, with a fresh attempt budget.
+pub async fn retry_plugin_delivery(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthUser,
+    Path((id, delivery_id)): Path<(String, Uuid)>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    mgmt.retry_delivery(&id, delivery_id)
+        .await
+        .map_err(|e| map_mgmt_err(&e))?;
+    tracing::info!(
+        target: "audit",
+        event = "plugin.delivery_retried",
+        plugin_id = %id,
+        delivery_id = %delivery_id,
+        admin_id = %auth_user.id,
+        "👮🏻‍♂️ plugin delivery queued again by admin"
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// POST /api/admin/plugins/{id}/deliveries/{delivery_id}/cancel — cancel an
+/// unfinished delivery that is not running.
+pub async fn cancel_plugin_delivery(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthUser,
+    Path((id, delivery_id)): Path<(String, Uuid)>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    mgmt.cancel_delivery(&id, delivery_id)
+        .await
+        .map_err(|e| map_mgmt_err(&e))?;
+    tracing::info!(
+        target: "audit",
+        event = "plugin.delivery_cancelled",
+        plugin_id = %id,
+        delivery_id = %delivery_id,
+        admin_id = %auth_user.id,
+        "👮🏻‍♂️ plugin delivery cancelled by admin"
+    );
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// GET /api/admin/plugins/{id}/retention — the plugin's effective retention.
