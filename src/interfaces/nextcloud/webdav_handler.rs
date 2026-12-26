@@ -382,6 +382,10 @@ async fn handle_propfind(
                 .require(Subject::User(user.id), Permission::Read, resource)
                 .await?;
 
+            if depth != "0" {
+                state.mount_router.check_reachable(&folder.id).await?;
+            }
+
             // It's a folder — stream the multistatus: children are fetched in
             // pages and serialized chunk by chunk, so memory stays O(batch)
             // regardless of how many entries the folder holds.
