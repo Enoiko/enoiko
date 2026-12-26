@@ -6330,6 +6330,7 @@ impl AuthApplicationService {
         let needs_groups = claims.groups.is_none()
             && !(oidc_config.allowed_groups.trim().is_empty()
                 && oidc_config.admin_groups.trim().is_empty());
+        let mut user_info_failed = false;
         let claims = if claims.email.is_none() || needs_groups {
             match oidc.fetch_user_info(&token_set.access_token).await {
                 Ok(user_info) => OidcIdClaims {
@@ -6351,6 +6352,9 @@ impl AuthApplicationService {
                         "Failed to fetch UserInfo (continuing with ID token claims): {}",
                         e
                     );
+                    // A refusal or an unusable answer would come back at every
+                    // login and keep a revoked admin; only an outage passes.
+                    user_info_failed = e.is_transient();
                     claims
                 }
             }
@@ -6860,10 +6864,25 @@ impl AuthApplicationService {
             }
         };
 
+        if user_info_failed
+            && claims.groups.is_none()
+            && user.role() == UserRole::Admin
+            && !user.is_external()
+            && !oidc_config.admin_groups.trim().is_empty()
+        {
+            tracing::info!(
+                target: "audit",
+                event = "oidc.role_sync_skipped",
+                reason = "user_info_failed",
+                user_id = %user.id(),
+                "👮🏻‍♂️ OIDC admin role kept: the UserInfo call for the groups failed",
+            );
+        }
         let user = if let Some(role) = oidc_login_role(
             user.role(),
             user.is_external(),
-            claims.groups.as_deref().unwrap_or_default(),
+            claims.groups.as_deref(),
+            user_info_failed,
             &oidc_config,
         ) {
             self.user_storage
@@ -7028,7 +7047,8 @@ impl AuthApplicationService {
     /// act on. Ownership is claimed at setup or assigned by the CLI — both
     /// require access to the instance itself.
     fn map_oidc_role(&self, groups: &[String], config: &OidcConfig) -> UserRole {
-        oidc_login_role(UserRole::User, false, groups, config).unwrap_or(UserRole::User)
+        oidc_login_role(UserRole::User, false, Some(groups), false, config)
+            .unwrap_or(UserRole::User)
     }
 
     // `create_personal_folder` was removed in PR 3 of the
@@ -7040,13 +7060,18 @@ impl AuthApplicationService {
 fn oidc_login_role(
     current: UserRole,
     external: bool,
-    groups: &[String],
+    groups: Option<&[String]>,
+    user_info_failed: bool,
     config: &OidcConfig,
 ) -> Option<UserRole> {
     if current == UserRole::Owner || external || config.admin_groups.trim().is_empty() {
         return None;
     }
-    let role = if any_group_matches(&config.admin_groups, groups) {
+    // Groups we could not fetch are unknown; a claim the IdP omitted means none.
+    if groups.is_none() && user_info_failed {
+        return None;
+    }
+    let role = if any_group_matches(&config.admin_groups, groups.unwrap_or_default()) {
         UserRole::Admin
     } else {
         UserRole::User
@@ -7063,23 +7088,49 @@ mod oidc_role_sync_tests {
             admin_groups: "example-admins".into(),
             ..Default::default()
         };
-        let groups = vec!["example-admins".into()];
+        let groups = ["example-admins".to_string()];
+        let groups = Some(&groups[..]);
+        let none = Some(&[][..]);
         assert_eq!(
-            oidc_login_role(UserRole::User, false, &groups, &config),
+            oidc_login_role(UserRole::User, false, groups, false, &config),
             Some(UserRole::Admin)
         );
         assert_eq!(
-            oidc_login_role(UserRole::Admin, false, &[], &config),
+            oidc_login_role(UserRole::Admin, false, none, false, &config),
             Some(UserRole::User)
         );
-        assert_eq!(oidc_login_role(UserRole::Owner, false, &[], &config), None);
         assert_eq!(
-            oidc_login_role(UserRole::User, true, &groups, &config),
+            oidc_login_role(UserRole::Owner, false, none, false, &config),
             None
         );
         assert_eq!(
-            oidc_login_role(UserRole::Admin, false, &[], &OidcConfig::default()),
+            oidc_login_role(UserRole::User, true, groups, false, &config),
             None
+        );
+        assert_eq!(
+            oidc_login_role(UserRole::Admin, false, none, false, &OidcConfig::default()),
+            None
+        );
+    }
+
+    // A failed UserInfo call demoted every admin whose groups are not in the
+    // ID token. An answer without the claim must still demote: some IdPs omit
+    // it for a user with no groups left.
+    #[test]
+    fn failed_user_info_keeps_admin_but_an_omitted_claim_demotes() {
+        let config = OidcConfig {
+            admin_groups: "example-admins".into(),
+            ..Default::default()
+        };
+        let sync = |role, groups, failed| oidc_login_role(role, false, groups, failed, &config);
+        assert_eq!(sync(UserRole::Admin, None, true), None);
+        assert_eq!(sync(UserRole::User, None, true), None);
+        assert_eq!(sync(UserRole::Admin, None, false), Some(UserRole::User));
+        // Groups from the ID token count even if UserInfo failed.
+        let other = ["staff".to_string()];
+        assert_eq!(
+            sync(UserRole::Admin, Some(&other[..]), true),
+            Some(UserRole::User)
         );
     }
 }

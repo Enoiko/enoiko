@@ -191,6 +191,16 @@ impl OidcService {
         }
     }
 
+    /// Groups at the configured claim path; an unparseable path (refused at
+    /// startup) yields `None` so an allow-list gate fails closed.
+    fn groups_from(
+        &self,
+        extra: serde_json::Map<String, serde_json::Value>,
+    ) -> Option<Vec<String>> {
+        let path = self.config.groups_claim_path().ok()?;
+        extract_groups(&serde_json::Value::Object(extra), &path)
+    }
+
     /// Authoritative issuer URL from the IdP's discovery document —
     /// **cache-only, non-async, non-blocking**. Returns `Some(issuer)`
     /// when discovery has been fetched successfully before AND is not
@@ -210,16 +220,6 @@ impl OidcService {
     /// discovery-fetching path. Callers that need a display hint
     /// (providers endpoint) MUST use this non-async path and fall back
     /// to a config value when it returns `None`.
-    /// Groups at the configured claim path; an unparseable path (refused at
-    /// startup) yields `None` so an allow-list gate fails closed.
-    fn groups_from(
-        &self,
-        extra: serde_json::Map<String, serde_json::Value>,
-    ) -> Option<Vec<String>> {
-        let path = self.config.groups_claim_path().ok()?;
-        extract_groups(&serde_json::Value::Object(extra), &path)
-    }
-
     pub fn cached_issuer(&self) -> Option<String> {
         // try_read is non-blocking; if the cache write lock is held
         // (extremely rare, only during a discovery refresh), we return
@@ -621,13 +621,15 @@ impl OidcServicePort for OidcService {
             .send()
             .await
             .map_err(|e| {
-                DomainError::new(
-                    ErrorKind::InternalError,
-                    "OIDC",
-                    format!("UserInfo request failed: {}", e),
-                )
+                DomainError::transient_backend("OIDC", format!("UserInfo request failed: {}", e))
             })?;
 
+        if resp.status().is_server_error() {
+            return Err(DomainError::transient_backend(
+                "OIDC",
+                format!("UserInfo returned status {}", resp.status()),
+            ));
+        }
         if !resp.status().is_success() {
             return Err(DomainError::new(
                 ErrorKind::AccessDenied,
@@ -898,7 +900,7 @@ pub(crate) fn extract_groups(claims: &serde_json::Value, path: &ClaimPath) -> Op
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[derive(Clone)]
     struct SharedBuf(Arc<Mutex<Vec<u8>>>);
@@ -1113,6 +1115,8 @@ mod tests {
         );
         tokio::spawn(async move {
             if let Ok((mut stream, _)) = listener.accept().await {
+                // Closing with the request unread resets the connection on Windows.
+                let _ = stream.read(&mut [0u8; 4096]).await;
                 let _ = stream.write_all(raw.as_bytes()).await;
             }
         });
@@ -1136,6 +1140,7 @@ mod tests {
                     break;
                 };
                 hits_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.read(&mut [0u8; 4096]).await;
                 let _ = stream.write_all(raw.as_bytes()).await;
             }
         });
@@ -1159,6 +1164,39 @@ mod tests {
         let second = svc.get_discovery().await.expect("cached discovery");
         assert_eq!(second.issuer, first.issuer);
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    // Login keeps an admin role when UserInfo failed for a transient reason.
+    // Anything the IdP repeats at every login must not count, or a revoked
+    // admin keeps the role.
+    #[tokio::test]
+    async fn only_an_outage_of_user_info_is_transient() {
+        async fn transient(endpoint: Option<String>) -> bool {
+            let svc = OidcService::new(issuer_config("http://unused.example".to_string()));
+            *svc.discovery.write().await = Some(Cached::new(OidcDiscovery {
+                issuer: "https://idp.example".into(),
+                authorization_endpoint: String::new(),
+                token_endpoint: String::new(),
+                userinfo_endpoint: endpoint,
+                jwks_uri: String::new(),
+                end_session_endpoint: None,
+            }));
+            let err = svc.fetch_user_info("token").await.expect_err("must fail");
+            err.is_transient()
+        }
+        assert!(!transient(None).await, "no endpoint");
+        let addr = closing_listener().await;
+        assert!(transient(Some(format!("http://{addr}"))).await, "closed");
+        for (status, body, want) in [
+            ("503 Service Unavailable", "", true),
+            ("403 Forbidden", "", false),
+            ("429 Too Many Requests", "", false),
+            ("200 OK", r#"{"sub":"u","email_verified":"true"}"#, false),
+        ] {
+            let addr = spawn_http(status, body).await;
+            let got = transient(Some(format!("http://{addr}"))).await;
+            assert_eq!(got, want, "{status} {body}");
+        }
     }
 
     #[tokio::test]
