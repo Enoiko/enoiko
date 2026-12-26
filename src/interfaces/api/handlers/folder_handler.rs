@@ -26,7 +26,6 @@ use crate::application::ports::folder_ports::FolderUseCase;
 use crate::application::services::external_mount_router::ResolvedId;
 use crate::application::services::folder_service::FolderService;
 use crate::application::services::mount_registry::MountConfig;
-use crate::application::services::trash_service::trash_or_delete;
 use crate::common::di::AppState as GlobalAppState;
 use crate::domain::entities::file::File;
 use crate::domain::services::authorization::{Permission, Resource, Subject};
@@ -274,32 +273,14 @@ impl FolderHandler {
     ) -> impl IntoResponse {
         let user_id = auth_user.id;
 
-        // External mounts have no trash — a permanent provider delete is the
-        // only option. Route `ext:` ids straight to the mount-aware service
-        // delete, skipping the (always-failing) trash attempt.
-        if state.mount_router.is_mount_id(&id) {
-            return match state
-                .applications
-                .folder_service
-                .delete_folder_with_perms(&id, user_id)
-                .await
-            {
-                Ok(_) => StatusCode::NO_CONTENT.into_response(),
-                Err(err) => AppError::from(err).into_response(),
-            };
-        }
-
-        match trash_or_delete(
-            state.trash_service.as_deref(),
-            &id,
-            "folder",
-            user_id,
-            state
-                .applications
-                .folder_service
-                .delete_folder_with_perms(&id, user_id),
-        )
-        .await
+        // Trash-or-permanent is decided in the service, beside the delete it
+        // guards — and in the same layer the file door decides it. The mount
+        // case (no trash, so permanent) is a branch there, not here.
+        match state
+            .applications
+            .folder_service
+            .trash_or_delete_with_perms(&id, user_id)
+            .await
         {
             Ok(trashed) => {
                 tracing::info!(trashed, "Folder deleted: {}", id);
