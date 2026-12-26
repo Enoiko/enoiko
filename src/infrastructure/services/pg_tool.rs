@@ -8,9 +8,10 @@ pub fn pg_tool(program: &str, database_url: &str) -> Result<tokio::process::Comm
     // Neither message names the address, it may hold the password.
     let bad = |what: &str| DomainError::internal_error("Database", format!("{what} in the URL"));
     let mut url = url::Url::parse(database_url).map_err(|e| bad(&format!("{e}")))?;
-    // `me:secret@db` parses too, with `me` as the scheme.
-    if !matches!(url.scheme(), "postgres" | "postgresql") {
-        return Err(bad("no postgres scheme"));
+    // `me:secret@db` parses too, with `me` as the scheme, and a `#` in the
+    // password makes the rest of it a fragment.
+    if !matches!(url.scheme(), "postgres" | "postgresql") || url.fragment().is_some() {
+        return Err(bad("no postgres scheme, or a bare `#`,"));
     }
     let mut password = url.password().map(str::to_owned);
     if password.is_some() {
@@ -79,7 +80,9 @@ mod tests {
             let env = cmd.as_std().get_envs().find(|(k, _)| *k == "PGPASSWORD");
             assert_eq!(env.and_then(|(_, v)| v?.to_str()), password);
         }
-        let error = pg_tool("pg_dump", "me:s3cret@db").unwrap_err().to_string();
-        assert!(!error.contains("s3cret"), "{error}");
+        for url in ["me:s3cret@db", "postgres://me:12#s3cret@db/app"] {
+            let error = pg_tool("pg_dump", url).unwrap_err().to_string();
+            assert!(!error.contains("s3cret"), "{error}");
+        }
     }
 }
