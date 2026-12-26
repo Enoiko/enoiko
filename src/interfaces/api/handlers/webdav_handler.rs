@@ -2604,18 +2604,10 @@ async fn handle_mkcol(
     }
 
     // Check whether the target itself already exists (file or folder → 405).
-    // `exists_in_drive` is an existence-only probe (returns a bool), so no
-    // per-resource authz is applicable here — the create call below is
-    // authorised via `Permission::Create` on the parent.
-    if let Some(resolver) = &state.path_resolver {
-        if resolver.exists_in_drive(&path, drive_id).await? {
-            return Err(AppError::new(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "Collection already exists",
-                "AlreadyExists",
-            ));
-        }
-    } else if found(folder_service.get_folder_by_path(&path, drive_id).await)?.is_some() {
+    // No per-resource authz here: the create call below is authorised via
+    // `Permission::Create` on the parent.
+    let (_, existing) = find_create_target(&state, path.clone(), drive_id).await?;
+    if existing.is_some() {
         return Err(AppError::new(
             StatusCode::METHOD_NOT_ALLOWED,
             "Collection already exists",
