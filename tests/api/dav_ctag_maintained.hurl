@@ -84,6 +84,54 @@ variable "ctag_empty" != "0"
 
 
 # ─────────────────────────────────────────────────────────────
+# The roots list the same collections as the user's home, but the tag was
+# empty there, so a client listed every object on each sync (#129).
+# ─────────────────────────────────────────────────────────────
+PROPFIND {{base_url}}/caldav/
+Authorization: Bearer {{token}}
+Depth: 1
+Content-Type: application/xml
+```
+<?xml version="1.0" encoding="UTF-8"?>
+<D:propfind xmlns:D="DAV:" xmlns:CS="http://calendarserver.org/ns/"><D:prop><CS:getctag/></D:prop></D:propfind>
+```
+
+HTTP 207
+[Asserts]
+xpath "string(//*[local-name()='response'][contains(*[local-name()='href'],'{{calendar_id}}')]//*[local-name()='getctag'])" matches /^[0-9a-f]{32}$/
+
+
+POST {{base_url}}/api/address-books
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "name": "ctag-book", "description": "" }
+
+HTTP 201
+[Captures]
+ctag_book_id: jsonpath "$.id"
+
+
+PROPFIND {{base_url}}/carddav/
+Authorization: Bearer {{token}}
+Depth: 1
+Content-Type: application/xml
+```
+<?xml version="1.0" encoding="UTF-8"?>
+<D:propfind xmlns:D="DAV:" xmlns:CS="http://calendarserver.org/ns/"><D:prop><CS:getctag/></D:prop></D:propfind>
+```
+
+HTTP 207
+[Asserts]
+xpath "string(//*[local-name()='response'][contains(*[local-name()='href'],'{{ctag_book_id}}')]//*[local-name()='getctag'])" matches /^[0-9a-f]{32}$/
+
+
+DELETE {{base_url}}/api/address-books/{{ctag_book_id}}
+Authorization: Bearer {{token}}
+
+HTTP 204
+
+
+# ─────────────────────────────────────────────────────────────
 # Step 3 — Stability: no write, same tag. A client that resyncs
 #          here is resyncing for nothing.
 # ─────────────────────────────────────────────────────────────
