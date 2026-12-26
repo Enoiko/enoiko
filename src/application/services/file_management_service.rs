@@ -391,10 +391,11 @@ impl FileManagementService {
             .await?;
         self.require_target_folder_perm(folder_id, Permission::Create, caller_id)
             .await?;
-        // Without a target the file leaves its folder for everyone who sees it there.
+        // A file without a folder shows up in no listing.
         if folder_id.is_none() {
-            self.require_file_perm(file_id, Permission::Delete, caller_id)
-                .await?;
+            return Err(DomainError::validation_error(
+                "a target folder is required to move a file",
+            ));
         }
 
         // D5 `forbid_cross_drive_move` + D6 `resource.moved_between_drives` audit
