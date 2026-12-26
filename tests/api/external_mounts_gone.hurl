@@ -268,6 +268,35 @@ HTTP 200
 [Asserts]
 jsonpath "$[?(@.mount_folder_id=='{{disk}}')]" exists
 
+# A new mount loads all of them again, like a start: the missing one was dropped
+# and its folder took uploads as a plain one.
+POST {{base_url}}/api/admin/external-mounts
+Authorization: Bearer {{token}}
+Content-Type: application/json
+{ "name": "hurl-gone-other", "host_path": "{{mount_rest_root}}", "read_only": false, "drive_id": "{{drive_id}}" }
+
+HTTP 201
+[Captures]
+other: jsonpath "$.mount_folder_id"
+
+GET {{base_url}}/webdav/hurl-gone-disk/hello.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 503
+
+PUT {{base_url}}/webdav/hurl-gone-disk/hurl-gone-dav.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+`x`
+
+HTTP 503
+
+DELETE {{base_url}}/api/admin/external-mounts/{{other}}
+Authorization: Bearer {{token}}
+
+HTTP 204
+
 # A new mount on a missing directory is still refused.
 
 POST {{base_url}}/api/admin/external-mounts
