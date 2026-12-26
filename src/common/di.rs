@@ -513,7 +513,7 @@ impl AppServiceFactory {
             // `off` is the documented escape hatch, for an operator who knows
             // the content is unreadable and needs the instance up anyway. A
             // number overrides the sample size; 0 is the same as `off`.
-            let raw = std::env::var("OXICLOUD_STORAGE_KEY_PROBE").unwrap_or_default();
+            let raw = crate::common::config::var("OXICLOUD_STORAGE_KEY_PROBE").unwrap_or_default();
             let sample = match raw.trim().to_ascii_lowercase().as_str() {
                 "" => DEFAULT_SAMPLE,
                 "off" | "false" | "0" => 0,
@@ -3535,17 +3535,17 @@ impl AppServiceFactory {
             // need these knobs today.
             let mut limits =
                 crate::application::services::collab_session_service::CollabLimits::default();
-            if let Ok(raw) = std::env::var("OXICLOUD_COLLAB_DEBOUNCE_IDLE_MS")
+            if let Ok(raw) = crate::common::config::var("OXICLOUD_COLLAB_DEBOUNCE_IDLE_MS")
                 && let Ok(ms) = raw.parse::<u64>()
             {
                 limits.debounce_idle = std::time::Duration::from_millis(ms);
             }
-            if let Ok(raw) = std::env::var("OXICLOUD_COLLAB_DEBOUNCE_MAX_MS")
+            if let Ok(raw) = crate::common::config::var("OXICLOUD_COLLAB_DEBOUNCE_MAX_MS")
                 && let Ok(ms) = raw.parse::<u64>()
             {
                 limits.debounce_max = std::time::Duration::from_millis(ms);
             }
-            if let Ok(raw) = std::env::var("OXICLOUD_COLLAB_DEBOUNCE_TICK_MS")
+            if let Ok(raw) = crate::common::config::var("OXICLOUD_COLLAB_DEBOUNCE_TICK_MS")
                 && let Ok(ms) = raw.parse::<u64>()
             {
                 limits.debounce_tick = std::time::Duration::from_millis(ms);
@@ -3556,7 +3556,7 @@ impl AppServiceFactory {
             // for extreme workflows (long-form technical docs) or
             // shrink to test the enforcement path with cheap
             // fixtures.
-            if let Ok(raw) = std::env::var("OXICLOUD_COLLAB_MAX_DOC_BYTES")
+            if let Ok(raw) = crate::common::config::var("OXICLOUD_COLLAB_MAX_DOC_BYTES")
                 && let Ok(bytes) = raw.parse::<usize>()
             {
                 limits.max_doc_bytes = bytes;
@@ -3606,12 +3606,12 @@ impl AppServiceFactory {
             // TTL resolution: seconds env wins over minutes when both
             // are set (seconds is the test-suite escape hatch; minutes
             // is the prod granularity). Default 30 minutes.
-            let default_idle_ttl = std::env::var("OXICLOUD_COLLAB_IDLE_TTL_SECONDS")
+            let default_idle_ttl = crate::common::config::var("OXICLOUD_COLLAB_IDLE_TTL_SECONDS")
                 .ok()
                 .and_then(|s| s.parse::<u64>().ok())
                 .map(std::time::Duration::from_secs)
                 .or_else(|| {
-                    std::env::var("OXICLOUD_COLLAB_IDLE_TTL_MINUTES")
+                    crate::common::config::var("OXICLOUD_COLLAB_IDLE_TTL_MINUTES")
                         .ok()
                         .and_then(|s| s.parse::<u64>().ok())
                         .map(|m| std::time::Duration::from_secs(m.saturating_mul(60)))
@@ -3653,15 +3653,17 @@ impl AppServiceFactory {
                 );
             }
 
-            let default_batch_limit = std::env::var("OXICLOUD_COLLAB_IDLE_BATCH_LIMIT")
-                .ok()
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(200);
-            let scan_interval = std::env::var("OXICLOUD_COLLAB_IDLE_SCAN_INTERVAL_SECS")
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .map(std::time::Duration::from_secs)
-                .unwrap_or_else(|| std::time::Duration::from_secs(5 * 60));
+            let default_batch_limit =
+                crate::common::config::var("OXICLOUD_COLLAB_IDLE_BATCH_LIMIT")
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(200);
+            let scan_interval =
+                crate::common::config::var("OXICLOUD_COLLAB_IDLE_SCAN_INTERVAL_SECS")
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map(std::time::Duration::from_secs)
+                    .unwrap_or_else(|| std::time::Duration::from_secs(5 * 60));
             Arc::new(
                 crate::infrastructure::services::collab_idle_gc_service::CollabIdleGcService::new(
                     collab,
@@ -3684,7 +3686,8 @@ impl AppServiceFactory {
             // Load OIDC config from env vars (the snapshot from startup)
             let env_oidc = crate::common::config::OidcConfig::from_env();
             let hosts_set_in_env = env_oidc.enabled
-                && std::env::var("OXICLOUD_OIDC_FRONTEND_URL").is_ok_and(|v| !v.is_empty());
+                && crate::common::config::var("OXICLOUD_OIDC_FRONTEND_URL")
+                    .is_ok_and(|v| !v.is_empty());
 
             let admin_svc = Arc::new(AdminSettingsService::new(
                 settings_repo.clone(),

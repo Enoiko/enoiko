@@ -44,7 +44,7 @@ pub const SECTIONS: &[&str] = &[
 /// Every setting a config file may carry, as `(section, variable)`.
 ///
 /// Kept honest by `known_table_covers_every_env_var`, which scans the source
-/// for `env::var("OXICLOUD_…")` reads and fails on anything missing here.
+/// for `config::var("OXICLOUD_…")` reads and fails on anything missing here.
 pub const KNOWN: &[(&str, &str)] = &[
     // ── [server] ─────────────────────────────────────────────────────────
     ("server", "OXICLOUD_BASE_PATH"),
@@ -682,18 +682,26 @@ mod tests {
     }
 
     /// The table is only useful while it covers what the code reads. Scan the
-    /// tree for `env::var("OXICLOUD_…")` and fail on anything unlisted — a new
-    /// knob must be reachable from a config file, not just from the shell.
+    /// tree for `var("OXICLOUD_…")` and fail on anything unlisted — a new knob
+    /// must be reachable from a config file, not just from the shell. A direct
+    /// `env::var` fails too: it ignores the `_FILE` form of the setting.
     #[test]
     fn known_table_covers_every_env_var() {
-        fn scan(dir: &Path, found: &mut Vec<String>) {
+        fn scan(dir: &Path, found: &mut Vec<String>, direct: &mut Vec<String>) {
             for entry in std::fs::read_dir(dir).expect("readable source dir") {
                 let path = entry.expect("readable entry").path();
                 if path.is_dir() {
-                    scan(&path, found);
+                    scan(&path, found, direct);
                 } else if path.extension().is_some_and(|e| e == "rs") {
                     let body = std::fs::read_to_string(&path).expect("readable source file");
-                    for (idx, _) in body.match_indices("env::var") {
+                    for (idx, _) in body
+                        .match_indices("var(")
+                        .chain(body.match_indices("var_os("))
+                    {
+                        // `set_var(` and `remove_var(` are not reads.
+                        if body[..idx].ends_with('_') {
+                            continue;
+                        }
                         let rest = &body[idx..];
                         let Some(open) = rest.find('"') else { continue };
                         let Some(close) = rest[open + 1..].find('"') else {
@@ -703,7 +711,16 @@ mod tests {
                         let plain = name
                             .chars()
                             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-                        if name.starts_with("OXICLOUD_") && plain && !rest[..open].contains(';') {
+                        if !name.starts_with("OXICLOUD_") || rest[..open].contains(';') {
+                            continue;
+                        }
+                        if body[..idx].ends_with("env::")
+                            && !META.contains(&name)
+                            && !name.contains('…')
+                        {
+                            direct.push(format!("{name} in {}", path.display()));
+                        }
+                        if plain {
                             found.push(name.to_string());
                         }
                     }
@@ -715,11 +732,13 @@ mod tests {
         // inside it, so it is deliberately absent from the table.
         const META: &[&str] = &["OXICLOUD_CONFIG"];
 
-        let mut found = Vec::new();
+        let (mut found, mut direct) = (Vec::new(), Vec::new());
         scan(
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
             &mut found,
+            &mut direct,
         );
+        assert!(direct.is_empty(), "read these with config::var: {direct:?}");
         found.sort();
         found.dedup();
         assert!(found.len() > 100, "the scan found suspiciously little");

@@ -54,7 +54,7 @@ pub enum Outcome {
 pub fn target_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     explicit
         .or_else(|| {
-            std::env::var("OXICLOUD_GEOIP_DATABASE_PATH")
+            crate::common::config::var("OXICLOUD_GEOIP_DATABASE_PATH")
                 .ok()
                 .map(PathBuf::from)
         })

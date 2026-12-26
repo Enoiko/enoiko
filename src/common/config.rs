@@ -1086,7 +1086,7 @@ pub const LEGACY_STORAGE_BACKEND_VARS: &[&str] = &[
 /// (`AppConfig::from_env`) `.expect(...)` on the result — an invalid
 /// storage config must abort at startup, not silently degrade.
 pub fn parse_storage_entries() -> Result<Vec<NamedStorageEntry>, String> {
-    let entries_raw = env::var("OXICLOUD_STORAGE_ENTRIES").unwrap_or_default();
+    let entries_raw = var("OXICLOUD_STORAGE_ENTRIES").unwrap_or_default();
     let entries_raw = entries_raw.trim();
     // Named as the operator set them: a key given only as a file must not look
     // like "no config".
@@ -1183,7 +1183,7 @@ pub fn parse_storage_entries() -> Result<Vec<NamedStorageEntry>, String> {
 /// [`NamedStorageEntry`]. Called by [`parse_storage_entries`] for each
 /// declared name.
 fn parse_named_entry(name: &str) -> Result<NamedStorageEntry, String> {
-    let backend_raw = env::var(format!("OXICLOUD_STORAGE_{name}_BACKEND")).map_err(|_| {
+    let backend_raw = var(format!("OXICLOUD_STORAGE_{name}_BACKEND")).map_err(|_| {
         format!(
             "OXICLOUD_STORAGE_{name}_BACKEND is missing — every entry declared in \
              OXICLOUD_STORAGE_ENTRIES must specify its backend type (local / s3 / azure)."
@@ -1211,12 +1211,12 @@ fn parse_named_entry(name: &str) -> Result<NamedStorageEntry, String> {
             // then to the framework default at build time. The fallback
             // means a Local entry can be declared with just `_BACKEND=local`
             // in .env — matches the friction level of the flat-var world.
-            root_dir = env::var(format!("OXICLOUD_STORAGE_{name}_ROOT_DIR"))
+            root_dir = var(format!("OXICLOUD_STORAGE_{name}_ROOT_DIR"))
                 .ok()
-                .or_else(|| env::var("OXICLOUD_STORAGE_PATH").ok());
+                .or_else(|| var("OXICLOUD_STORAGE_PATH").ok());
         }
         StorageBackendType::S3 => {
-            let bucket = env::var(format!("OXICLOUD_STORAGE_{name}_S3_BUCKET"))
+            let bucket = var(format!("OXICLOUD_STORAGE_{name}_S3_BUCKET"))
                 .map_err(|_| {
                     format!(
                         "OXICLOUD_STORAGE_{name}_S3_BUCKET is required when \
@@ -1232,9 +1232,9 @@ fn parse_named_entry(name: &str) -> Result<NamedStorageEntry, String> {
                 ));
             }
             s3 = Some(S3StorageConfig {
-                endpoint_url: env::var(format!("OXICLOUD_STORAGE_{name}_S3_ENDPOINT_URL")).ok(),
+                endpoint_url: var(format!("OXICLOUD_STORAGE_{name}_S3_ENDPOINT_URL")).ok(),
                 bucket,
-                region: env::var(format!("OXICLOUD_STORAGE_{name}_S3_REGION"))
+                region: var(format!("OXICLOUD_STORAGE_{name}_S3_REGION"))
                     .unwrap_or_else(|_| "us-east-1".to_string()),
                 access_key: env_or_file(&format!("OXICLOUD_STORAGE_{name}_S3_ACCESS_KEY"))
                     .unwrap_or_else(|e| panic!("{}", e))
@@ -1242,13 +1242,13 @@ fn parse_named_entry(name: &str) -> Result<NamedStorageEntry, String> {
                 secret_key: env_or_file(&format!("OXICLOUD_STORAGE_{name}_S3_SECRET_KEY"))
                     .unwrap_or_else(|e| panic!("{}", e))
                     .unwrap_or_default(),
-                force_path_style: env::var(format!("OXICLOUD_STORAGE_{name}_S3_FORCE_PATH_STYLE"))
+                force_path_style: var(format!("OXICLOUD_STORAGE_{name}_S3_FORCE_PATH_STYLE"))
                     .map(|v| v.parse::<bool>().unwrap_or(false))
                     .unwrap_or(false),
             });
         }
         StorageBackendType::Azure => {
-            let container = env::var(format!("OXICLOUD_STORAGE_{name}_AZURE_CONTAINER"))
+            let container = var(format!("OXICLOUD_STORAGE_{name}_AZURE_CONTAINER"))
                 .map_err(|_| {
                     format!(
                         "OXICLOUD_STORAGE_{name}_AZURE_CONTAINER is required when \
@@ -1264,7 +1264,7 @@ fn parse_named_entry(name: &str) -> Result<NamedStorageEntry, String> {
                 ));
             }
             azure = Some(AzureStorageConfig {
-                account_name: env::var(format!("OXICLOUD_STORAGE_{name}_AZURE_ACCOUNT_NAME"))
+                account_name: var(format!("OXICLOUD_STORAGE_{name}_AZURE_ACCOUNT_NAME"))
                     .unwrap_or_default(),
                 account_key: env_or_file(&format!("OXICLOUD_STORAGE_{name}_AZURE_ACCOUNT_KEY"))
                     .unwrap_or_else(|e| panic!("{}", e))
@@ -1272,7 +1272,7 @@ fn parse_named_entry(name: &str) -> Result<NamedStorageEntry, String> {
                 container,
                 sas_token: env_or_file(&format!("OXICLOUD_STORAGE_{name}_AZURE_SAS_TOKEN"))
                     .unwrap_or_else(|e| panic!("{}", e)),
-                endpoint_url: env::var(format!("OXICLOUD_STORAGE_{name}_AZURE_ENDPOINT_URL")).ok(),
+                endpoint_url: var(format!("OXICLOUD_STORAGE_{name}_AZURE_ENDPOINT_URL")).ok(),
             });
         }
     }
@@ -1301,7 +1301,7 @@ fn parse_named_entry(name: &str) -> Result<NamedStorageEntry, String> {
 /// storage-backend var is present. Preserves the exact field-population
 /// logic `AppConfig::from_env` used to run inline.
 fn synthesize_default_from_legacy_vars() -> Result<NamedStorageEntry, String> {
-    let backend = match env::var("OXICLOUD_STORAGE_BACKEND")
+    let backend = match var("OXICLOUD_STORAGE_BACKEND")
         .unwrap_or_default()
         .to_lowercase()
         .as_str()
@@ -1317,10 +1317,10 @@ fn synthesize_default_from_legacy_vars() -> Result<NamedStorageEntry, String> {
 
     match backend {
         StorageBackendType::Local => {
-            root_dir = env::var("OXICLOUD_STORAGE_PATH").ok();
+            root_dir = var("OXICLOUD_STORAGE_PATH").ok();
         }
         StorageBackendType::S3 => {
-            let bucket = env::var("OXICLOUD_S3_BUCKET").unwrap_or_default();
+            let bucket = var("OXICLOUD_S3_BUCKET").unwrap_or_default();
             if bucket.is_empty() {
                 return Err(
                     "OXICLOUD_STORAGE_BACKEND=s3 but OXICLOUD_S3_BUCKET is not set — legacy \
@@ -1329,22 +1329,22 @@ fn synthesize_default_from_legacy_vars() -> Result<NamedStorageEntry, String> {
                 );
             }
             s3 = Some(S3StorageConfig {
-                endpoint_url: env::var("OXICLOUD_S3_ENDPOINT_URL").ok(),
+                endpoint_url: var("OXICLOUD_S3_ENDPOINT_URL").ok(),
                 bucket,
-                region: env::var("OXICLOUD_S3_REGION").unwrap_or_else(|_| "us-east-1".to_string()),
+                region: var("OXICLOUD_S3_REGION").unwrap_or_else(|_| "us-east-1".to_string()),
                 access_key: env_or_file("OXICLOUD_S3_ACCESS_KEY")
                     .unwrap_or_else(|e| panic!("{}", e))
                     .unwrap_or_default(),
                 secret_key: env_or_file("OXICLOUD_S3_SECRET_KEY")
                     .unwrap_or_else(|e| panic!("{}", e))
                     .unwrap_or_default(),
-                force_path_style: env::var("OXICLOUD_S3_FORCE_PATH_STYLE")
+                force_path_style: var("OXICLOUD_S3_FORCE_PATH_STYLE")
                     .map(|v| v.parse::<bool>().unwrap_or(false))
                     .unwrap_or(false),
             });
         }
         StorageBackendType::Azure => {
-            let container = env::var("OXICLOUD_AZURE_CONTAINER").unwrap_or_default();
+            let container = var("OXICLOUD_AZURE_CONTAINER").unwrap_or_default();
             if container.is_empty() {
                 return Err(
                     "OXICLOUD_STORAGE_BACKEND=azure but OXICLOUD_AZURE_CONTAINER is not set — \
@@ -1353,14 +1353,14 @@ fn synthesize_default_from_legacy_vars() -> Result<NamedStorageEntry, String> {
                 );
             }
             azure = Some(AzureStorageConfig {
-                account_name: env::var("OXICLOUD_AZURE_ACCOUNT_NAME").unwrap_or_default(),
+                account_name: var("OXICLOUD_AZURE_ACCOUNT_NAME").unwrap_or_default(),
                 account_key: env_or_file("OXICLOUD_AZURE_ACCOUNT_KEY")
                     .unwrap_or_else(|e| panic!("{}", e))
                     .unwrap_or_default(),
                 container,
                 sas_token: env_or_file("OXICLOUD_AZURE_SAS_TOKEN")
                     .unwrap_or_else(|e| panic!("{}", e)),
-                endpoint_url: env::var("OXICLOUD_AZURE_ENDPOINT_URL").ok(),
+                endpoint_url: var("OXICLOUD_AZURE_ENDPOINT_URL").ok(),
             });
         }
     }
@@ -2479,9 +2479,8 @@ impl OpaqueConfig {
     /// to the [`Default`] impl when unset, so the config is safe to
     /// construct even in `Off` mode.
     pub fn from_env() -> Self {
-        use std::env;
         let mut cfg = Self::default();
-        if let Ok(v) = env::var("OXICLOUD_AUTH_OPAQUE_MODE") {
+        if let Ok(v) = var("OXICLOUD_AUTH_OPAQUE_MODE") {
             match crate::infrastructure::services::opaque_service::OpaqueMode::parse(&v) {
                 Some(m) => cfg.mode = m,
                 None => {
@@ -2494,20 +2493,20 @@ impl OpaqueConfig {
                 }
             }
         }
-        if let Ok(v) = env::var("OXICLOUD_AUTH_OPAQUE_SERVER_SETUP") {
+        if let Ok(v) = var("OXICLOUD_AUTH_OPAQUE_SERVER_SETUP") {
             cfg.server_setup_b64 = Some(v);
         }
-        if let Ok(v) = env::var("OXICLOUD_AUTH_OPAQUE_KSF_MEMORY_KIB")
+        if let Ok(v) = var("OXICLOUD_AUTH_OPAQUE_KSF_MEMORY_KIB")
             && let Ok(n) = v.parse::<u32>()
         {
             cfg.ksf_memory_kib = n;
         }
-        if let Ok(v) = env::var("OXICLOUD_AUTH_OPAQUE_KSF_ITERATIONS")
+        if let Ok(v) = var("OXICLOUD_AUTH_OPAQUE_KSF_ITERATIONS")
             && let Ok(n) = v.parse::<u32>()
         {
             cfg.ksf_iterations = n;
         }
-        if let Ok(v) = env::var("OXICLOUD_AUTH_OPAQUE_KSF_PARALLELISM")
+        if let Ok(v) = var("OXICLOUD_AUTH_OPAQUE_KSF_PARALLELISM")
             && let Ok(n) = v.parse::<u32>()
         {
             cfg.ksf_parallelism = n;
@@ -2559,15 +2558,14 @@ impl OpaqueConfig {
 impl OidcConfig {
     /// Load OIDC configuration from environment variables only
     pub fn from_env() -> Self {
-        use std::env;
         let mut cfg = Self::default();
-        if let Ok(v) = env::var("OXICLOUD_OIDC_ENABLED") {
+        if let Ok(v) = var("OXICLOUD_OIDC_ENABLED") {
             cfg.enabled = v.parse::<bool>().unwrap_or(false);
         }
-        if let Ok(v) = env::var("OXICLOUD_OIDC_ISSUER_URL") {
+        if let Ok(v) = var("OXICLOUD_OIDC_ISSUER_URL") {
             cfg.issuer_url = v;
         }
-        if let Ok(v) = env::var("OXICLOUD_OIDC_CLIENT_ID") {
+        if let Ok(v) = var("OXICLOUD_OIDC_CLIENT_ID") {
             cfg.client_id = v;
         }
         // Supports OXICLOUD_OIDC_CLIENT_SECRET or OXICLOUD_OIDC_CLIENT_SECRET_FILE (Docker Secrets style)
@@ -2576,34 +2574,34 @@ impl OidcConfig {
             Ok(Some(v)) => cfg.client_secret = v,
             _ => {}
         }
-        if let Ok(v) = env::var("OXICLOUD_OIDC_REDIRECT_URI") {
+        if let Ok(v) = var("OXICLOUD_OIDC_REDIRECT_URI") {
             cfg.redirect_uri = v;
         }
-        if let Ok(v) = env::var("OXICLOUD_OIDC_SCOPES") {
+        if let Ok(v) = var("OXICLOUD_OIDC_SCOPES") {
             cfg.scopes = v;
         }
-        if let Ok(v) = env::var("OXICLOUD_OIDC_FRONTEND_URL") {
+        if let Ok(v) = var("OXICLOUD_OIDC_FRONTEND_URL") {
             cfg.frontend_url = v;
         }
-        if let Ok(v) = env::var("OXICLOUD_OIDC_AUTO_PROVISION") {
+        if let Ok(v) = var("OXICLOUD_OIDC_AUTO_PROVISION") {
             cfg.auto_provision = v.parse::<bool>().unwrap_or(true);
         }
-        if let Ok(v) = env::var("OXICLOUD_OIDC_AUTO_LINK_EMAIL_MATCH") {
+        if let Ok(v) = var("OXICLOUD_OIDC_AUTO_LINK_EMAIL_MATCH") {
             cfg.auto_link_email_match = v.parse::<bool>().unwrap_or(true);
         }
-        if let Ok(v) = env::var("OXICLOUD_OIDC_ADMIN_GROUPS") {
+        if let Ok(v) = var("OXICLOUD_OIDC_ADMIN_GROUPS") {
             cfg.admin_groups = v;
         }
-        if let Ok(v) = env::var("OXICLOUD_OIDC_GROUPS_CLAIM") {
+        if let Ok(v) = var("OXICLOUD_OIDC_GROUPS_CLAIM") {
             cfg.groups_claim = v;
         }
-        if let Ok(v) = env::var("OXICLOUD_OIDC_ALLOWED_GROUPS") {
+        if let Ok(v) = var("OXICLOUD_OIDC_ALLOWED_GROUPS") {
             cfg.allowed_groups = v;
         }
-        if let Ok(v) = env::var("OXICLOUD_OIDC_DISABLE_PASSWORD_LOGIN") {
+        if let Ok(v) = var("OXICLOUD_OIDC_DISABLE_PASSWORD_LOGIN") {
             cfg.disable_password_login = v.parse::<bool>().unwrap_or(false);
         }
-        if let Ok(v) = env::var("OXICLOUD_OIDC_PROVIDER_NAME") {
+        if let Ok(v) = var("OXICLOUD_OIDC_PROVIDER_NAME") {
             cfg.provider_name = v;
         }
         cfg
@@ -4173,11 +4171,11 @@ impl BackupConfig {
     /// Read from the environment. Absent destination = feature off.
     pub fn from_env() -> Self {
         Self {
-            destination: env::var("OXICLOUD_BACKUP_DESTINATION")
+            destination: var("OXICLOUD_BACKUP_DESTINATION")
                 .ok()
                 .filter(|v| !v.trim().is_empty())
                 .map(PathBuf::from),
-            restore_storage: env::var("OXICLOUD_BACKUP_RESTORE_STORAGE")
+            restore_storage: var("OXICLOUD_BACKUP_RESTORE_STORAGE")
                 .ok()
                 .filter(|v| !v.trim().is_empty()),
         }
@@ -4418,13 +4416,11 @@ impl RuntimeConfig {
     pub fn from_env() -> Self {
         Self {
             worker_threads: parse_thread_count(
-                env::var("OXICLOUD_WORKER_THREADS")
+                var("OXICLOUD_WORKER_THREADS")
                     .or_else(|_| env::var("TOKIO_WORKER_THREADS"))
                     .ok(),
             ),
-            max_blocking_threads: parse_thread_count(
-                env::var("OXICLOUD_MAX_BLOCKING_THREADS").ok(),
-            ),
+            max_blocking_threads: parse_thread_count(var("OXICLOUD_MAX_BLOCKING_THREADS").ok()),
         }
     }
 }
@@ -4649,43 +4645,43 @@ impl AppConfig {
             // 0 disables the advisory; anything unparseable falls back to the
             // default rather than silencing it, since a typo must not quietly
             // turn off a warning.
-            geoip_stale_after_days: env::var("OXICLOUD_GEOIP_STALE_AFTER_DAYS")
+            geoip_stale_after_days: var("OXICLOUD_GEOIP_STALE_AFTER_DAYS")
                 .ok()
                 .and_then(|v| v.trim().parse::<u32>().ok())
                 .unwrap_or(35),
-            geoip_database_path: env::var("OXICLOUD_GEOIP_DATABASE_PATH")
+            geoip_database_path: var("OXICLOUD_GEOIP_DATABASE_PATH")
                 .ok()
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
-            themes: ThemesConfig::parse(env::var("OXICLOUD_THEMES_PATH").ok())
+            themes: ThemesConfig::parse(var("OXICLOUD_THEMES_PATH").ok())
                 .and_then(|config| {
-                    config.with_force_default(env::var("OXICLOUD_FORCE_DEFAULT_THEME").ok())
+                    config.with_force_default(var("OXICLOUD_FORCE_DEFAULT_THEME").ok())
                 })
                 .unwrap_or_else(|error| panic!("Invalid themes configuration: {error}")),
             ..Self::default()
         };
 
         // Use environment variables to override default values
-        if let Ok(storage_path) = env::var("OXICLOUD_STORAGE_PATH") {
+        if let Ok(storage_path) = var("OXICLOUD_STORAGE_PATH") {
             config.storage_path = PathBuf::from(storage_path);
         }
 
-        if let Ok(static_path) = env::var("OXICLOUD_STATIC_PATH") {
+        if let Ok(static_path) = var("OXICLOUD_STATIC_PATH") {
             config.static_path = PathBuf::from(static_path);
         }
 
-        if let Ok(temp_dir) = env::var("OXICLOUD_TEMP_DIR") {
+        if let Ok(temp_dir) = var("OXICLOUD_TEMP_DIR") {
             config.temp_dir = PathBuf::from(temp_dir);
         }
 
-        if let Ok(server_port) = env::var("OXICLOUD_SERVER_PORT")
+        if let Ok(server_port) = var("OXICLOUD_SERVER_PORT")
             && let Ok(port) = server_port.parse::<u16>()
         {
             config.server_port = port;
         }
 
-        if let Ok(server_host) = env::var("OXICLOUD_SERVER_HOST") {
+        if let Ok(server_host) = var("OXICLOUD_SERVER_HOST") {
             config.server_host = server_host;
         }
 
@@ -4694,7 +4690,7 @@ impl AppConfig {
         // server emits, so a silently-dropped value boots a server whose
         // links all 404 behind the prefixed proxy with nothing pointing
         // back at this config line.
-        if let Ok(raw) = env::var("OXICLOUD_BASE_PATH") {
+        if let Ok(raw) = var("OXICLOUD_BASE_PATH") {
             config.base_path = parse_base_path(&raw);
         }
 
@@ -4702,7 +4698,7 @@ impl AppConfig {
         // string treated the same as unset (a common bare-word `=` shape
         // in .env files). Parse failure is a fatal-shaped warning so
         // operators don't silently ship without metrics they expected.
-        if let Ok(raw) = env::var("OXICLOUD_METRICS_LISTEN")
+        if let Ok(raw) = var("OXICLOUD_METRICS_LISTEN")
             && !raw.trim().is_empty()
         {
             match raw.parse::<std::net::SocketAddr>() {
@@ -4729,8 +4725,8 @@ impl AppConfig {
         // a precedence rule: this list can delete files, and an operator
         // who left the old name in a compose file while adding the new one
         // must not have to guess which list ran.
-        let new_name = env::var("OXICLOUD_JOBS_STARTUP").ok();
-        let old_name = env::var("OXICLOUD_STARTUP_JOBS").ok();
+        let new_name = var("OXICLOUD_JOBS_STARTUP").ok();
+        let old_name = var("OXICLOUD_STARTUP_JOBS").ok();
         if new_name.is_some() && old_name.is_some() {
             panic!(
                 "both OXICLOUD_JOBS_STARTUP and OXICLOUD_STARTUP_JOBS are set. \
@@ -4769,7 +4765,7 @@ impl AppConfig {
         // reason: a schedule entry that silently fails to parse leaves the
         // job on whatever the code hardcoded, so the panel shows a cadence
         // and the operator believes their override took effect.
-        if let Ok(raw) = env::var("OXICLOUD_JOBS_SCHEDULED") {
+        if let Ok(raw) = var("OXICLOUD_JOBS_SCHEDULED") {
             // Overrides the defaults per job — see
             // `parse_scheduled_jobs_with_overrides`
             // for why, and for what the empty string still means.
@@ -4781,55 +4777,55 @@ impl AppConfig {
         // bad: resolving to "everything" pages someone for an anomaly, and
         // resolving to "nothing" is indistinguishable from a healthy
         // instance. An operator who typed it wants it.
-        if let Ok(raw) = env::var("OXICLOUD_JOBS_NOTIFY_MIN_SEVERITY") {
+        if let Ok(raw) = var("OXICLOUD_JOBS_NOTIFY_MIN_SEVERITY") {
             config.jobs_notify.min_severity =
                 crate::application::ports::notification_sink_ports::NotifyThreshold::parse(&raw)
                     .unwrap_or_else(|e| panic!("OXICLOUD_JOBS_NOTIFY_MIN_SEVERITY: {e}"));
         }
-        if let Ok(raw) = env::var("OXICLOUD_JOBS_NOTIFY_EMAIL_TO") {
+        if let Ok(raw) = var("OXICLOUD_JOBS_NOTIFY_EMAIL_TO") {
             config.jobs_notify.email_to = parse_notify_emails(&raw)
                 .unwrap_or_else(|e| panic!("OXICLOUD_JOBS_NOTIFY_EMAIL_TO: {e}"));
         }
         // The webhook transport is not jobs-scoped — see `WebhookConfig`.
-        config.webhook.url = non_empty_url(env::var("OXICLOUD_WEBHOOK_URL"));
-        if let Ok(raw) = env::var("OXICLOUD_WEBHOOK_FORMAT") {
+        config.webhook.url = non_empty_url(var("OXICLOUD_WEBHOOK_URL"));
+        if let Ok(raw) = var("OXICLOUD_WEBHOOK_FORMAT") {
             config.webhook.format =
                 crate::infrastructure::services::webhook_notification_sink::WebhookFormat::parse(
                     &raw,
                 )
                 .unwrap_or_else(|e| panic!("OXICLOUD_WEBHOOK_FORMAT: {e}"));
         }
-        config.webhook.target = env::var("OXICLOUD_WEBHOOK_TARGET")
+        config.webhook.target = var("OXICLOUD_WEBHOOK_TARGET")
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
 
-        if let Ok(v) = env::var("OXICLOUD_REUSE_PORT") {
+        if let Ok(v) = var("OXICLOUD_REUSE_PORT") {
             config.reuse_port = v.eq_ignore_ascii_case("true") || v == "1";
         }
 
         config.runtime = RuntimeConfig::from_env();
 
-        if let Ok(v) = env::var("OXICLOUD_FFMPEG_PATH") {
+        if let Ok(v) = var("OXICLOUD_FFMPEG_PATH") {
             config.video_thumbnails.ffmpeg_path = v;
         }
-        if let Ok(v) = env::var("OXICLOUD_VIDEO_THUMBNAIL_CONCURRENCY")
+        if let Ok(v) = var("OXICLOUD_VIDEO_THUMBNAIL_CONCURRENCY")
             && let Ok(n) = v.parse::<usize>()
         {
             config.video_thumbnails.concurrency = Some(n);
         }
-        if let Ok(v) = env::var("OXICLOUD_VIDEO_THUMBNAIL_TIMEOUT_SECS")
+        if let Ok(v) = var("OXICLOUD_VIDEO_THUMBNAIL_TIMEOUT_SECS")
             && let Ok(n) = v.parse::<u64>()
         {
             config.video_thumbnails.timeout_secs = n;
         }
-        if let Ok(v) = env::var("OXICLOUD_VIDEO_THUMBNAIL_MAX_MB")
+        if let Ok(v) = var("OXICLOUD_VIDEO_THUMBNAIL_MAX_MB")
             && let Ok(n) = v.parse::<u64>()
         {
             config.video_thumbnails.max_mb = n;
         }
 
-        if let Ok(v) = env::var("OXICLOUD_AUTHZ_ENGINE") {
+        if let Ok(v) = var("OXICLOUD_AUTHZ_ENGINE") {
             config.auth.authz_engine = Some(v);
         }
 
@@ -4889,43 +4885,41 @@ impl AppConfig {
             }
         }
 
-        if let Ok(max_connections) =
-            env::var("OXICLOUD_DB_MAX_CONNECTIONS").map(|v| v.parse::<u32>())
+        if let Ok(max_connections) = var("OXICLOUD_DB_MAX_CONNECTIONS").map(|v| v.parse::<u32>())
             && let Ok(val) = max_connections
         {
             config.database.max_connections = val;
         }
 
-        if let Ok(min_connections) =
-            env::var("OXICLOUD_DB_MIN_CONNECTIONS").map(|v| v.parse::<u32>())
+        if let Ok(min_connections) = var("OXICLOUD_DB_MIN_CONNECTIONS").map(|v| v.parse::<u32>())
             && let Ok(val) = min_connections
         {
             config.database.min_connections = val;
         }
 
         if let Ok(max_conn) =
-            env::var("OXICLOUD_DB_MAINTENANCE_MAX_CONNECTIONS").map(|v| v.parse::<u32>())
+            var("OXICLOUD_DB_MAINTENANCE_MAX_CONNECTIONS").map(|v| v.parse::<u32>())
             && let Ok(val) = max_conn
         {
             config.database.maintenance_max_connections = val;
         }
 
         if let Ok(min_conn) =
-            env::var("OXICLOUD_DB_MAINTENANCE_MIN_CONNECTIONS").map(|v| v.parse::<u32>())
+            var("OXICLOUD_DB_MAINTENANCE_MIN_CONNECTIONS").map(|v| v.parse::<u32>())
             && let Ok(val) = min_conn
         {
             config.database.maintenance_min_connections = val;
         }
 
         if let Ok(stmt_timeout) =
-            env::var("OXICLOUD_DB_STATEMENT_TIMEOUT_SECS").map(|v| v.parse::<u64>())
+            var("OXICLOUD_DB_STATEMENT_TIMEOUT_SECS").map(|v| v.parse::<u64>())
             && let Ok(val) = stmt_timeout
         {
             config.database.statement_timeout_secs = val;
         }
 
         if let Ok(interval) =
-            env::var("OXICLOUD_DB_POOL_MONITOR_INTERVAL_SECS").map(|v| v.parse::<u64>())
+            var("OXICLOUD_DB_POOL_MONITOR_INTERVAL_SECS").map(|v| v.parse::<u64>())
             && let Ok(val) = interval
         {
             config.database.pool_monitor_interval_secs = val;
@@ -5023,21 +5017,21 @@ impl AppConfig {
         }
 
         if let Ok(access_token_expiry) =
-            env::var("OXICLOUD_ACCESS_TOKEN_EXPIRY_SECS").map(|v| v.parse::<i64>())
+            var("OXICLOUD_ACCESS_TOKEN_EXPIRY_SECS").map(|v| v.parse::<i64>())
             && let Ok(val) = access_token_expiry
         {
             config.auth.access_token_expiry_secs = val;
         }
 
         if let Ok(share_session_expiry) =
-            env::var("OXICLOUD_SHARE_SESSION_EXPIRY_SECS").map(|v| v.parse::<i64>())
+            var("OXICLOUD_SHARE_SESSION_EXPIRY_SECS").map(|v| v.parse::<i64>())
             && let Ok(val) = share_session_expiry
         {
             config.auth.share_session_expiry_secs = val;
         }
 
         if let Ok(refresh_token_expiry) =
-            env::var("OXICLOUD_REFRESH_TOKEN_EXPIRY_SECS").map(|v| v.parse::<i64>())
+            var("OXICLOUD_REFRESH_TOKEN_EXPIRY_SECS").map(|v| v.parse::<i64>())
             && let Ok(val) = refresh_token_expiry
         {
             config.auth.refresh_token_expiry_secs = val;
@@ -5046,100 +5040,96 @@ impl AppConfig {
         // Clamped at 0 rather than rejected: a negative grace is the same
         // intent as none, and a boot panic over a stray minus sign would be
         // a worse outcome than the strict behaviour it asks for.
-        if let Ok(grace) = env::var("OXICLOUD_REFRESH_TOKEN_GRACE_SECS").map(|v| v.parse::<i64>())
+        if let Ok(grace) = var("OXICLOUD_REFRESH_TOKEN_GRACE_SECS").map(|v| v.parse::<i64>())
             && let Ok(val) = grace
         {
             config.auth.refresh_token_grace_secs = val.max(0);
         }
 
         // Argon2 hashing parameters
-        if let Ok(v) = env::var("OXICLOUD_HASH_MEMORY_COST").map(|v| v.parse::<u32>())
+        if let Ok(v) = var("OXICLOUD_HASH_MEMORY_COST").map(|v| v.parse::<u32>())
             && let Ok(val) = v
         {
             config.auth.hash_memory_cost = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_HASH_TIME_COST").map(|v| v.parse::<u32>())
+        if let Ok(v) = var("OXICLOUD_HASH_TIME_COST").map(|v| v.parse::<u32>())
             && let Ok(val) = v
         {
             config.auth.hash_time_cost = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_HASH_PARALLELISM").map(|v| v.parse::<u32>())
+        if let Ok(v) = var("OXICLOUD_HASH_PARALLELISM").map(|v| v.parse::<u32>())
             && let Ok(val) = v
         {
             config.auth.hash_parallelism = val;
         }
 
         // Rate limiting / account lockout
-        if let Ok(v) = env::var("OXICLOUD_RATE_LIMIT_LOGIN_MAX").map(|v| v.parse::<u32>())
+        if let Ok(v) = var("OXICLOUD_RATE_LIMIT_LOGIN_MAX").map(|v| v.parse::<u32>())
             && let Ok(val) = v
         {
             config.auth.rate_limit.login_max_requests = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_RATE_LIMIT_LOGIN_WINDOW_SECS").map(|v| v.parse::<u64>())
+        if let Ok(v) = var("OXICLOUD_RATE_LIMIT_LOGIN_WINDOW_SECS").map(|v| v.parse::<u64>())
             && let Ok(val) = v
         {
             config.auth.rate_limit.login_window_secs = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_RATE_LIMIT_REGISTER_MAX").map(|v| v.parse::<u32>())
+        if let Ok(v) = var("OXICLOUD_RATE_LIMIT_REGISTER_MAX").map(|v| v.parse::<u32>())
             && let Ok(val) = v
         {
             config.auth.rate_limit.register_max_requests = val;
         }
-        if let Ok(v) =
-            env::var("OXICLOUD_RATE_LIMIT_REGISTER_WINDOW_SECS").map(|v| v.parse::<u64>())
+        if let Ok(v) = var("OXICLOUD_RATE_LIMIT_REGISTER_WINDOW_SECS").map(|v| v.parse::<u64>())
             && let Ok(val) = v
         {
             config.auth.rate_limit.register_window_secs = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_RATE_LIMIT_REFRESH_MAX").map(|v| v.parse::<u32>())
+        if let Ok(v) = var("OXICLOUD_RATE_LIMIT_REFRESH_MAX").map(|v| v.parse::<u32>())
             && let Ok(val) = v
         {
             config.auth.rate_limit.refresh_max_requests = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_RATE_LIMIT_REFRESH_WINDOW_SECS").map(|v| v.parse::<u64>())
+        if let Ok(v) = var("OXICLOUD_RATE_LIMIT_REFRESH_WINDOW_SECS").map(|v| v.parse::<u64>())
             && let Ok(val) = v
         {
             config.auth.rate_limit.refresh_window_secs = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_RATE_LIMIT_AUTH_FAILURE_MAX").map(|v| v.parse::<u32>())
+        if let Ok(v) = var("OXICLOUD_RATE_LIMIT_AUTH_FAILURE_MAX").map(|v| v.parse::<u32>())
             && let Ok(val) = v
         {
             config.auth.rate_limit.auth_failure_max_requests = val;
         }
-        if let Ok(v) =
-            env::var("OXICLOUD_RATE_LIMIT_AUTH_FAILURE_WINDOW_SECS").map(|v| v.parse::<u64>())
+        if let Ok(v) = var("OXICLOUD_RATE_LIMIT_AUTH_FAILURE_WINDOW_SECS").map(|v| v.parse::<u64>())
             && let Ok(val) = v
         {
             config.auth.rate_limit.auth_failure_window_secs = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_RATE_LIMIT_USER_PROFILE_MAX").map(|v| v.parse::<u32>())
+        if let Ok(v) = var("OXICLOUD_RATE_LIMIT_USER_PROFILE_MAX").map(|v| v.parse::<u32>())
             && let Ok(val) = v
         {
             config.auth.rate_limit.user_profile_max_requests = val;
         }
-        if let Ok(v) =
-            env::var("OXICLOUD_RATE_LIMIT_USER_PROFILE_WINDOW_SECS").map(|v| v.parse::<u64>())
+        if let Ok(v) = var("OXICLOUD_RATE_LIMIT_USER_PROFILE_WINDOW_SECS").map(|v| v.parse::<u64>())
             && let Ok(val) = v
         {
             config.auth.rate_limit.user_profile_window_secs = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_RATE_LIMIT_DELTA_UPLOAD_MAX").map(|v| v.parse::<u32>())
+        if let Ok(v) = var("OXICLOUD_RATE_LIMIT_DELTA_UPLOAD_MAX").map(|v| v.parse::<u32>())
             && let Ok(val) = v
         {
             config.auth.rate_limit.delta_upload_max_requests = val;
         }
-        if let Ok(v) =
-            env::var("OXICLOUD_RATE_LIMIT_DELTA_UPLOAD_WINDOW_SECS").map(|v| v.parse::<u64>())
+        if let Ok(v) = var("OXICLOUD_RATE_LIMIT_DELTA_UPLOAD_WINDOW_SECS").map(|v| v.parse::<u64>())
             && let Ok(val) = v
         {
             config.auth.rate_limit.delta_upload_window_secs = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_LOCKOUT_MAX_FAILURES").map(|v| v.parse::<u32>())
+        if let Ok(v) = var("OXICLOUD_LOCKOUT_MAX_FAILURES").map(|v| v.parse::<u32>())
             && let Ok(val) = v
         {
             config.auth.rate_limit.lockout_max_failures = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_LOCKOUT_DURATION_SECS").map(|v| v.parse::<u64>())
+        if let Ok(v) = var("OXICLOUD_LOCKOUT_DURATION_SECS").map(|v| v.parse::<u64>())
             && let Ok(val) = v
         {
             config.auth.rate_limit.lockout_duration_secs = val;
@@ -5151,7 +5141,7 @@ impl AppConfig {
         // SELF-register via `POST /api/auth/register`. Empty = no
         // restriction. Same parse shape as the external-domains list:
         // comma-separated, lowercased, trimmed, empties dropped.
-        if let Ok(v) = env::var("OXICLOUD_REGISTRATION_ALLOWED_EMAIL_DOMAINS") {
+        if let Ok(v) = var("OXICLOUD_REGISTRATION_ALLOWED_EMAIL_DOMAINS") {
             config.auth.registration_allowed_email_domains = v
                 .split(',')
                 .map(|d| d.trim().to_ascii_lowercase())
@@ -5165,7 +5155,7 @@ impl AppConfig {
         // the operator out. If the resulting list is empty (e.g. the
         // operator wrote `OXICLOUD_AUTH_METHODS=nope`), we restore the
         // default — a zero-method allowlist would refuse every login.
-        if let Ok(v) = env::var("OXICLOUD_AUTH_METHODS") {
+        if let Ok(v) = var("OXICLOUD_AUTH_METHODS") {
             // Fail-fast on operator error: an unknown token, an empty
             // allowlist, or a listed method whose infrastructure isn't
             // wired all indicate a misconfiguration that would silently
@@ -5198,7 +5188,7 @@ impl AppConfig {
             // Cross-validation A: `oidc` in the allowlist requires OIDC
             // to be enabled. Otherwise the login page would advertise a
             // method the server can't actually serve.
-            let oidc_env_enabled = env::var("OXICLOUD_OIDC_ENABLED")
+            let oidc_env_enabled = var("OXICLOUD_OIDC_ENABLED")
                 .ok()
                 .and_then(|s| s.parse::<bool>().ok())
                 .unwrap_or(false);
@@ -5260,7 +5250,7 @@ impl AppConfig {
         // the recommendation on the first boot after upgrade. Removal is
         // slated for the next major release; the setting continues to work
         // until then to avoid breaking existing deployments.
-        if let Ok(v) = env::var("OXICLOUD_OIDC_DISABLE_PASSWORD_LOGIN") {
+        if let Ok(v) = var("OXICLOUD_OIDC_DISABLE_PASSWORD_LOGIN") {
             let parsed = v.parse::<bool>().unwrap_or(false);
             tracing::warn!(
                 "OXICLOUD_OIDC_DISABLE_PASSWORD_LOGIN is DEPRECATED and will \
@@ -5284,7 +5274,7 @@ impl AppConfig {
             }
         }
 
-        if let Ok(v) = env::var("OXICLOUD_DPOP_MODE") {
+        if let Ok(v) = var("OXICLOUD_DPOP_MODE") {
             match DpopMode::from_env_str(&v) {
                 Some(mode) => config.auth.dpop_mode = mode,
                 None => panic!(
@@ -5293,7 +5283,7 @@ impl AppConfig {
             }
         }
 
-        if let Ok(v) = env::var("OXICLOUD_REQUIRE_VERIFIED_EMAIL") {
+        if let Ok(v) = var("OXICLOUD_REQUIRE_VERIFIED_EMAIL") {
             config.auth.require_verified_email = v.parse::<bool>().unwrap_or(false);
         }
 
@@ -5301,7 +5291,7 @@ impl AppConfig {
         // the SPA and server enforce the same rule. Default 8 matches
         // the historical hardcoded threshold. See
         // `AuthConfig::min_password_length` for the full rationale.
-        if let Ok(v) = env::var("OXICLOUD_AUTH_MIN_PASSWORD_LENGTH") {
+        if let Ok(v) = var("OXICLOUD_AUTH_MIN_PASSWORD_LENGTH") {
             match v.parse::<u8>() {
                 Ok(n) => {
                     if n < 8 {
@@ -5332,7 +5322,7 @@ impl AppConfig {
         // AFTER this block (see the MagicLinkConfig section below) so a
         // deployment setting BOTH env vars ends up with a single copy
         // of `PermitMagicLinkForPasswordUsers` regardless of order.
-        if let Ok(v) = env::var("OXICLOUD_AUTH_POLICIES") {
+        if let Ok(v) = var("OXICLOUD_AUTH_POLICIES") {
             for token in v.split(',') {
                 match AuthPolicy::parse(token) {
                     Some(policy) if !config.auth.auth_policies.contains(&policy) => {
@@ -5372,13 +5362,13 @@ impl AppConfig {
 
         // Feature flags
         if let Ok(enable_file_sharing) =
-            env::var("OXICLOUD_ENABLE_FILE_SHARING").map(|v| v.parse::<bool>())
+            var("OXICLOUD_ENABLE_FILE_SHARING").map(|v| v.parse::<bool>())
             && let Ok(val) = enable_file_sharing
         {
             config.features.enable_file_sharing = val;
         }
 
-        if let Ok(enable_trash) = env::var("OXICLOUD_ENABLE_TRASH").map(|v| v.parse::<bool>())
+        if let Ok(enable_trash) = var("OXICLOUD_ENABLE_TRASH").map(|v| v.parse::<bool>())
             && let Ok(val) = enable_trash
         {
             config.features.enable_trash = val;
@@ -5390,8 +5380,7 @@ impl AppConfig {
         // this with `OXICLOUD_MESSAGEBUS_KEEPALIVE_SECONDS` at the env
         // level. Internal struct field keeps the codebase-wide
         // `enable_*` convention.
-        if let Ok(enable_message_bus) =
-            env::var("OXICLOUD_MESSAGEBUS_ENABLE").map(|v| v.parse::<bool>())
+        if let Ok(enable_message_bus) = var("OXICLOUD_MESSAGEBUS_ENABLE").map(|v| v.parse::<bool>())
             && let Ok(val) = enable_message_bus
         {
             config.features.enable_message_bus = val;
@@ -5406,7 +5395,7 @@ impl AppConfig {
         // named at startup, not as "the feature is on but does
         // nothing" once users complain.
         if let Ok(enable_markdown_collab) =
-            env::var("OXICLOUD_ENABLE_MARKDOWN_COLLAB").map(|v| v.parse::<bool>())
+            var("OXICLOUD_ENABLE_MARKDOWN_COLLAB").map(|v| v.parse::<bool>())
             && let Ok(val) = enable_markdown_collab
         {
             config.features.enable_markdown_collab = val;
@@ -5429,7 +5418,7 @@ impl AppConfig {
         // is off, this flag is naturally a no-op (the FE sees
         // `message_bus: false` first and skips WS setup entirely).
         if let Ok(enable_shared_worker_bus) =
-            env::var("OXICLOUD_ENABLE_SHARED_WORKER_BUS").map(|v| v.parse::<bool>())
+            var("OXICLOUD_ENABLE_SHARED_WORKER_BUS").map(|v| v.parse::<bool>())
             && let Ok(val) = enable_shared_worker_bus
         {
             config.features.enable_shared_worker_bus = val;
@@ -5438,7 +5427,7 @@ impl AppConfig {
         // Slice E — notification retention. Read as u32 so a
         // non-numeric or negative value falls back to the declared
         // default (30 days) rather than crashing at boot.
-        if let Ok(raw) = env::var("OXICLOUD_NOTIFICATIONS_RETENTION_DAYS")
+        if let Ok(raw) = var("OXICLOUD_NOTIFICATIONS_RETENTION_DAYS")
             && let Ok(val) = raw.parse::<u32>()
         {
             config.features.notifications_retention_days = val.max(1);
@@ -5447,45 +5436,45 @@ impl AppConfig {
         // Content-touch retention. Same u32 discipline as the notification
         // window above: a non-numeric or negative value falls back to the
         // declared default rather than crashing at boot.
-        if let Ok(raw) = env::var("OXICLOUD_FILE_TOUCHES_RETENTION_DAYS")
+        if let Ok(raw) = var("OXICLOUD_FILE_TOUCHES_RETENTION_DAYS")
             && let Ok(val) = raw.parse::<u32>()
         {
             config.features.file_touches_retention_days = val.max(1);
         }
 
-        if let Ok(enable_search) = env::var("OXICLOUD_ENABLE_SEARCH").map(|v| v.parse::<bool>())
+        if let Ok(enable_search) = var("OXICLOUD_ENABLE_SEARCH").map(|v| v.parse::<bool>())
             && let Ok(val) = enable_search
         {
             config.features.enable_search = val;
         }
 
-        if let Ok(enable_music) = env::var("OXICLOUD_ENABLE_MUSIC").map(|v| v.parse::<bool>())
+        if let Ok(enable_music) = var("OXICLOUD_ENABLE_MUSIC").map(|v| v.parse::<bool>())
             && let Ok(val) = enable_music
         {
             config.features.enable_music = val;
         }
 
-        if let Ok(enable_photos) = env::var("OXICLOUD_ENABLE_PHOTOS").map(|v| v.parse::<bool>())
+        if let Ok(enable_photos) = var("OXICLOUD_ENABLE_PHOTOS").map(|v| v.parse::<bool>())
             && let Ok(val) = enable_photos
         {
             config.features.enable_photos = val;
         }
 
         if let Ok(enable_recent_changes) =
-            env::var("OXICLOUD_ENABLE_RECENT_CHANGES").map(|v| v.parse::<bool>())
+            var("OXICLOUD_ENABLE_RECENT_CHANGES").map(|v| v.parse::<bool>())
             && let Ok(val) = enable_recent_changes
         {
             config.features.enable_recent_changes = val;
         }
 
-        if let Ok(enable_places) = env::var("OXICLOUD_ENABLE_PLACES").map(|v| v.parse::<bool>())
+        if let Ok(enable_places) = var("OXICLOUD_ENABLE_PLACES").map(|v| v.parse::<bool>())
             && let Ok(val) = enable_places
         {
             config.features.enable_places = val;
         }
 
         if let Ok(enable_video_thumbnails) =
-            env::var("OXICLOUD_ENABLE_VIDEO_THUMBNAILS").map(|v| v.parse::<bool>())
+            var("OXICLOUD_ENABLE_VIDEO_THUMBNAILS").map(|v| v.parse::<bool>())
             && let Ok(val) = enable_video_thumbnails
         {
             config.features.enable_video_thumbnails = val;
@@ -5494,17 +5483,17 @@ impl AppConfig {
         // Grant-cleanup daemon. Purges rows from `storage.role_grants`
         // whose `expires_at` is more than `grace_days` in the past.
         // See `GrantCleanupConfig` for defaults + rationale.
-        if let Ok(v) = env::var("OXICLOUD_GRANT_CLEANUP_ENABLED").map(|v| v.parse::<bool>())
+        if let Ok(v) = var("OXICLOUD_GRANT_CLEANUP_ENABLED").map(|v| v.parse::<bool>())
             && let Ok(val) = v
         {
             config.features.grant_cleanup.enabled = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_GRANT_CLEANUP_GRACE_DAYS").map(|v| v.parse::<u32>())
+        if let Ok(v) = var("OXICLOUD_GRANT_CLEANUP_GRACE_DAYS").map(|v| v.parse::<u32>())
             && let Ok(val) = v
         {
             config.features.grant_cleanup.grace_days = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_GRANT_CLEANUP_INTERVAL_HOURS").map(|v| v.parse::<u64>())
+        if let Ok(v) = var("OXICLOUD_GRANT_CLEANUP_INTERVAL_HOURS").map(|v| v.parse::<u64>())
             && let Ok(val) = v
         {
             config.features.grant_cleanup.interval_hours = val.max(1);
@@ -5514,25 +5503,22 @@ impl AppConfig {
         // window is ENFORCED at authentication, so these settings decide
         // which credentials still work — not just which rows survive.
         // See `AppPasswordLifecycleConfig`.
-        if let Ok(v) = env::var("OXICLOUD_APP_PASSWORD_IDLE_EXPIRY_DAYS").map(|v| v.parse::<u32>())
+        if let Ok(v) = var("OXICLOUD_APP_PASSWORD_IDLE_EXPIRY_DAYS").map(|v| v.parse::<u32>())
             && let Ok(val) = v
         {
             config.features.app_password_lifecycle.idle_expiry_days = val;
         }
-        if let Ok(v) =
-            env::var("OXICLOUD_APP_PASSWORD_UNUSED_EXPIRY_DAYS").map(|v| v.parse::<u32>())
+        if let Ok(v) = var("OXICLOUD_APP_PASSWORD_UNUSED_EXPIRY_DAYS").map(|v| v.parse::<u32>())
             && let Ok(val) = v
         {
             config.features.app_password_lifecycle.unused_expiry_days = val;
         }
-        if let Ok(v) =
-            env::var("OXICLOUD_APP_PASSWORD_CLEANUP_GRACE_DAYS").map(|v| v.parse::<u32>())
+        if let Ok(v) = var("OXICLOUD_APP_PASSWORD_CLEANUP_GRACE_DAYS").map(|v| v.parse::<u32>())
             && let Ok(val) = v
         {
             config.features.app_password_lifecycle.cleanup_grace_days = val;
         }
-        if let Ok(v) =
-            env::var("OXICLOUD_APP_PASSWORD_CLEANUP_INTERVAL_HOURS").map(|v| v.parse::<u64>())
+        if let Ok(v) = var("OXICLOUD_APP_PASSWORD_CLEANUP_INTERVAL_HOURS").map(|v| v.parse::<u64>())
             && let Ok(val) = v
         {
             config
@@ -5583,45 +5569,45 @@ impl AppConfig {
         // `/drives/` or `drives` interchangeably; empty string means
         // "no default-drive shortcut, `/webdav/` IS the drive listing".
         // See `FeaturesConfig::webdav_drive_listing_prefix`.
-        if let Ok(raw) = env::var("OXICLOUD_WEBDAV_DRIVE_LISTING_PREFIX") {
+        if let Ok(raw) = var("OXICLOUD_WEBDAV_DRIVE_LISTING_PREFIX") {
             config.features.webdav_drive_listing_prefix = raw.trim_matches('/').to_string();
         }
 
-        if let Ok(enable_faces) = env::var("OXICLOUD_ENABLE_FACES").map(|v| v.parse::<bool>())
+        if let Ok(enable_faces) = var("OXICLOUD_ENABLE_FACES").map(|v| v.parse::<bool>())
             && let Ok(val) = enable_faces
         {
             config.features.enable_faces = val;
         }
 
         if let Ok(enable_external_mounts) =
-            env::var("OXICLOUD_ENABLE_EXTERNAL_MOUNTS").map(|v| v.parse::<bool>())
+            var("OXICLOUD_ENABLE_EXTERNAL_MOUNTS").map(|v| v.parse::<bool>())
             && let Ok(val) = enable_external_mounts
         {
             config.features.enable_external_mounts = val;
         }
 
         // Faces (People) ONNX runtime + models — operator-provided at runtime.
-        if let Ok(v) = env::var("OXICLOUD_FACES_ORT_DYLIB").or_else(|_| env::var("ORT_DYLIB_PATH"))
+        if let Ok(v) = var("OXICLOUD_FACES_ORT_DYLIB").or_else(|_| env::var("ORT_DYLIB_PATH"))
             && !v.is_empty()
         {
             config.faces.ort_dylib = Some(PathBuf::from(v));
         }
-        if let Ok(v) = env::var("OXICLOUD_FACES_DETECTOR_MODEL")
+        if let Ok(v) = var("OXICLOUD_FACES_DETECTOR_MODEL")
             && !v.is_empty()
         {
             config.faces.detector_model = Some(PathBuf::from(v));
         }
-        if let Ok(v) = env::var("OXICLOUD_FACES_EMBEDDER_MODEL")
+        if let Ok(v) = var("OXICLOUD_FACES_EMBEDDER_MODEL")
             && !v.is_empty()
         {
             config.faces.embedder_model = Some(PathBuf::from(v));
         }
-        if let Ok(v) = env::var("OXICLOUD_FACES_DET_SIZE").map(|v| v.parse::<u32>())
+        if let Ok(v) = var("OXICLOUD_FACES_DET_SIZE").map(|v| v.parse::<u32>())
             && let Ok(val) = v
         {
             config.faces.det_size = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_FACES_DET_THRESHOLD").map(|v| v.parse::<f32>())
+        if let Ok(v) = var("OXICLOUD_FACES_DET_THRESHOLD").map(|v| v.parse::<f32>())
             && let Ok(val) = v
         {
             config.faces.det_threshold = val;
@@ -5631,144 +5617,142 @@ impl AppConfig {
         // question: where do bundles go? Absent means the scheduled job is not
         // registered at all — see `BackupConfig`.
         config.backup = BackupConfig::from_env();
-        if let Ok(v) = env::var("OXICLOUD_FACES_NMS_THRESHOLD").map(|v| v.parse::<f32>())
+        if let Ok(v) = var("OXICLOUD_FACES_NMS_THRESHOLD").map(|v| v.parse::<f32>())
             && let Ok(val) = v
         {
             config.faces.nms_threshold = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_FACES_INTRA_THREADS").map(|v| v.parse::<usize>())
+        if let Ok(v) = var("OXICLOUD_FACES_INTRA_THREADS").map(|v| v.parse::<usize>())
             && let Ok(val) = v
         {
             config.faces.intra_threads = val;
         }
 
         // Content search (embedded Tantivy index)
-        if let Ok(v) = env::var("OXICLOUD_ENABLE_CONTENT_SEARCH").map(|v| v.parse::<bool>())
+        if let Ok(v) = var("OXICLOUD_ENABLE_CONTENT_SEARCH").map(|v| v.parse::<bool>())
             && let Ok(val) = v
         {
             config.content_search.enabled = val;
         }
-        if let Ok(dir) = env::var("OXICLOUD_CONTENT_INDEX_DIR")
+        if let Ok(dir) = var("OXICLOUD_CONTENT_INDEX_DIR")
             && !dir.trim().is_empty()
         {
             config.content_search.index_dir = Some(PathBuf::from(dir.trim()));
         }
-        if let Ok(v) = env::var("OXICLOUD_CONTENT_INDEX_FLUSH_MS").map(|v| v.parse::<u64>())
+        if let Ok(v) = var("OXICLOUD_CONTENT_INDEX_FLUSH_MS").map(|v| v.parse::<u64>())
             && let Ok(val) = v
         {
             config.content_search.flush_interval_ms = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_CONTENT_INDEX_MAX_FILE_BYTES").map(|v| v.parse::<u64>())
+        if let Ok(v) = var("OXICLOUD_CONTENT_INDEX_MAX_FILE_BYTES").map(|v| v.parse::<u64>())
             && let Ok(val) = v
         {
             config.content_search.max_extract_file_bytes = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_CONTENT_INDEX_MAX_TEXT_BYTES").map(|v| v.parse::<usize>())
+        if let Ok(v) = var("OXICLOUD_CONTENT_INDEX_MAX_TEXT_BYTES").map(|v| v.parse::<usize>())
             && let Ok(val) = v
         {
             config.content_search.max_text_bytes = val;
         }
 
         // Search-results cache (byte-bounded)
-        if let Ok(v) = env::var("OXICLOUD_SEARCH_CACHE_MAX_BYTES").map(|v| v.parse::<u64>())
+        if let Ok(v) = var("OXICLOUD_SEARCH_CACHE_MAX_BYTES").map(|v| v.parse::<u64>())
             && let Ok(val) = v
         {
             config.search_cache.max_bytes = val;
         }
 
         // WASM plugin runtime
-        if let Ok(v) = env::var("OXICLOUD_ENABLE_PLUGINS").map(|v| v.parse::<bool>())
+        if let Ok(v) = var("OXICLOUD_ENABLE_PLUGINS").map(|v| v.parse::<bool>())
             && let Ok(val) = v
         {
             config.plugins.enabled = val;
         }
-        if let Ok(dir) = env::var("OXICLOUD_PLUGINS_DIR")
+        if let Ok(dir) = var("OXICLOUD_PLUGINS_DIR")
             && !dir.trim().is_empty()
         {
             config.plugins.plugins_dir = Some(PathBuf::from(dir.trim()));
         }
-        if let Ok(v) = env::var("OXICLOUD_PLUGIN_TIMEOUT_MS").map(|v| v.parse::<u64>())
+        if let Ok(v) = var("OXICLOUD_PLUGIN_TIMEOUT_MS").map(|v| v.parse::<u64>())
             && let Ok(val) = v
         {
             config.plugins.invocation_timeout_ms = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_PLUGIN_MAX_MEMORY_PAGES").map(|v| v.parse::<u32>())
+        if let Ok(v) = var("OXICLOUD_PLUGIN_MAX_MEMORY_PAGES").map(|v| v.parse::<u32>())
             && let Ok(val) = v
         {
             config.plugins.max_memory_pages = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_PLUGIN_MAX_INPUT_BYTES").map(|v| v.parse::<usize>())
+        if let Ok(v) = var("OXICLOUD_PLUGIN_MAX_INPUT_BYTES").map(|v| v.parse::<usize>())
             && let Ok(val) = v
         {
             config.plugins.max_input_bytes = val;
         }
-        if let Ok(dir) = env::var("OXICLOUD_PLUGIN_LOG_DIR")
+        if let Ok(dir) = var("OXICLOUD_PLUGIN_LOG_DIR")
             && !dir.trim().is_empty()
         {
             config.plugins.log_dir = Some(PathBuf::from(dir.trim()));
         }
-        if let Ok(v) = env::var("OXICLOUD_PLUGIN_LOG_MAX_FILE_BYTES").map(|v| v.parse::<u64>())
+        if let Ok(v) = var("OXICLOUD_PLUGIN_LOG_MAX_FILE_BYTES").map(|v| v.parse::<u64>())
             && let Ok(val) = v
         {
             config.plugins.log_max_file_bytes = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_PLUGIN_LOG_MAX_SEGMENTS").map(|v| v.parse::<u32>())
+        if let Ok(v) = var("OXICLOUD_PLUGIN_LOG_MAX_SEGMENTS").map(|v| v.parse::<u32>())
             && let Ok(val) = v
         {
             config.plugins.log_max_segments = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_PLUGIN_LOG_RETENTION_DAYS").map(|v| v.parse::<u32>())
+        if let Ok(v) = var("OXICLOUD_PLUGIN_LOG_RETENTION_DAYS").map(|v| v.parse::<u32>())
             && let Ok(val) = v
         {
             config.plugins.log_retention_days = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_PLUGIN_LOG_TOTAL_MAX_BYTES").map(|v| v.parse::<u64>())
+        if let Ok(v) = var("OXICLOUD_PLUGIN_LOG_TOTAL_MAX_BYTES").map(|v| v.parse::<u64>())
             && let Ok(val) = v
         {
             config.plugins.log_total_max_bytes = val;
         }
-        if let Ok(v) =
-            env::var("OXICLOUD_PLUGIN_MAX_CONCURRENT_INVOCATIONS").map(|v| v.parse::<usize>())
+        if let Ok(v) = var("OXICLOUD_PLUGIN_MAX_CONCURRENT_INVOCATIONS").map(|v| v.parse::<usize>())
             && let Ok(val) = v
         {
             config.plugins.max_concurrent_invocations = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_PLUGIN_LOG_QUEUE_CAPACITY").map(|v| v.parse::<usize>())
+        if let Ok(v) = var("OXICLOUD_PLUGIN_LOG_QUEUE_CAPACITY").map(|v| v.parse::<usize>())
             && let Ok(val) = v
         {
             config.plugins.log_queue_capacity = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_PLUGIN_CACHE_IDLE_TTL_SECS").map(|v| v.parse::<u64>())
+        if let Ok(v) = var("OXICLOUD_PLUGIN_CACHE_IDLE_TTL_SECS").map(|v| v.parse::<u64>())
             && let Ok(val) = v
         {
             config.plugins.cache_idle_ttl_secs = val;
         }
         if let Ok(v) =
-            env::var("OXICLOUD_PLUGIN_MAX_BUNDLE_DECOMPRESSED_BYTES").map(|v| v.parse::<u64>())
+            var("OXICLOUD_PLUGIN_MAX_BUNDLE_DECOMPRESSED_BYTES").map(|v| v.parse::<u64>())
             && let Ok(val) = v
         {
             config.plugins.max_bundle_decompressed_bytes = val;
         }
 
-        if let Ok(v) = env::var("OXICLOUD_EXPOSE_SYSTEM_USERS").map(|v| v.parse::<bool>())
+        if let Ok(v) = var("OXICLOUD_EXPOSE_SYSTEM_USERS").map(|v| v.parse::<bool>())
             && let Ok(val) = v
         {
             config.features.expose_system_users = val;
         }
 
         // Storage limits
-        if let Ok(max_upload) = env::var("OXICLOUD_MAX_UPLOAD_SIZE").map(|v| v.parse::<usize>())
+        if let Ok(max_upload) = var("OXICLOUD_MAX_UPLOAD_SIZE").map(|v| v.parse::<usize>())
             && let Ok(val) = max_upload
         {
             config.storage.max_upload_size = val;
         }
-        if let Ok(chunk_max) = env::var("OXICLOUD_CHUNK_MAX_BYTES").map(|v| v.parse::<usize>())
+        if let Ok(chunk_max) = var("OXICLOUD_CHUNK_MAX_BYTES").map(|v| v.parse::<usize>())
             && let Ok(val) = chunk_max
         {
             config.storage.chunk_max_bytes = val;
         }
-        if let Ok(direct_max) =
-            env::var("OXICLOUD_DIRECT_PUT_MAX_BYTES").map(|v| v.parse::<usize>())
+        if let Ok(direct_max) = var("OXICLOUD_DIRECT_PUT_MAX_BYTES").map(|v| v.parse::<usize>())
             && let Ok(val) = direct_max
         {
             config.storage.direct_put_max_bytes = val;
@@ -5778,48 +5762,46 @@ impl AppConfig {
         // long uploads (multi-chunk resumable transfers); sysadmins commonly
         // want them on fast/local storage (NVMe). This knob lets that be
         // expressed.
-        if let Ok(dir) = env::var("OXICLOUD_CHUNK_DIR")
+        if let Ok(dir) = var("OXICLOUD_CHUNK_DIR")
             && !dir.trim().is_empty()
         {
             config.storage.chunk_dir = Some(PathBuf::from(dir.trim()));
         }
 
         // Background storage-usage reconciliation interval
-        if let Ok(secs) =
-            env::var("OXICLOUD_STORAGE_USAGE_RECONCILE_SECS").map(|v| v.parse::<u64>())
+        if let Ok(secs) = var("OXICLOUD_STORAGE_USAGE_RECONCILE_SECS").map(|v| v.parse::<u64>())
             && let Ok(val) = secs
         {
             config.storage.usage_reconcile_secs = val;
         }
 
         // Tree-ETag dirty-queue flush cadence
-        if let Ok(ms) = env::var("OXICLOUD_TREE_ETAG_FLUSH_MS").map(|v| v.parse::<u64>())
+        if let Ok(ms) = var("OXICLOUD_TREE_ETAG_FLUSH_MS").map(|v| v.parse::<u64>())
             && let Ok(val) = ms
         {
             config.storage.tree_etag_flush_ms = val;
         }
 
         // RFC 6578 sync-collection change-log retention
-        if let Ok(days) = env::var("OXICLOUD_SYNC_LOG_RETENTION_DAYS").map(|v| v.parse::<u32>())
+        if let Ok(days) = var("OXICLOUD_SYNC_LOG_RETENTION_DAYS").map(|v| v.parse::<u32>())
             && let Ok(val) = days
         {
             config.storage.sync_log_retention_days = val;
         }
         if let Ok(hours) =
-            env::var("OXICLOUD_SYNC_LOG_RETENTION_SWEEP_INTERVAL_HOURS").map(|v| v.parse::<u64>())
+            var("OXICLOUD_SYNC_LOG_RETENTION_SWEEP_INTERVAL_HOURS").map(|v| v.parse::<u64>())
             && let Ok(val) = hours
         {
             config.storage.sync_log_retention_sweep_interval_hours = val;
         }
-        if let Ok(rows) =
-            env::var("OXICLOUD_SYNC_LOG_MAX_ROWS_PER_COLLECTION").map(|v| v.parse::<u32>())
+        if let Ok(rows) = var("OXICLOUD_SYNC_LOG_MAX_ROWS_PER_COLLECTION").map(|v| v.parse::<u32>())
             && let Ok(val) = rows
         {
             config.storage.sync_log_max_rows_per_collection = val;
         }
 
         // Legacy whole-file blob re-chunk migration (startup background task)
-        if let Ok(enabled) = env::var("OXICLOUD_LEGACY_RECHUNK") {
+        if let Ok(enabled) = var("OXICLOUD_LEGACY_RECHUNK") {
             config.storage.legacy_rechunk_enabled =
                 enabled.eq_ignore_ascii_case("true") || enabled == "1";
         }
@@ -5837,7 +5819,7 @@ impl AppConfig {
                 &mut quotas.shared_drive_bytes,
             ),
         ] {
-            if let Ok(raw) = env::var(var)
+            if let Ok(raw) = crate::common::config::var(var)
                 && let Some(bytes) =
                     parse_quota_bytes(&raw).unwrap_or_else(|e| panic!("{var}: {e}"))
             {
@@ -5861,7 +5843,7 @@ impl AppConfig {
         log_storage_encryption_summary(&config.storage_entries);
 
         // Storage backend selection
-        if let Ok(backend) = env::var("OXICLOUD_STORAGE_BACKEND") {
+        if let Ok(backend) = var("OXICLOUD_STORAGE_BACKEND") {
             match backend.to_lowercase().as_str() {
                 "s3" => config.storage.backend = StorageBackendType::S3,
                 "azure" => config.storage.backend = StorageBackendType::Azure,
@@ -5871,21 +5853,21 @@ impl AppConfig {
 
         // S3-compatible storage configuration
         if config.storage.backend == StorageBackendType::S3 {
-            let bucket = env::var("OXICLOUD_S3_BUCKET").unwrap_or_default();
+            let bucket = var("OXICLOUD_S3_BUCKET").unwrap_or_default();
             if bucket.is_empty() {
                 tracing::warn!("OXICLOUD_STORAGE_BACKEND=s3 but OXICLOUD_S3_BUCKET is not set");
             }
             config.storage.s3 = Some(S3StorageConfig {
-                endpoint_url: env::var("OXICLOUD_S3_ENDPOINT_URL").ok(),
+                endpoint_url: var("OXICLOUD_S3_ENDPOINT_URL").ok(),
                 bucket,
-                region: env::var("OXICLOUD_S3_REGION").unwrap_or_else(|_| "us-east-1".to_string()),
+                region: var("OXICLOUD_S3_REGION").unwrap_or_else(|_| "us-east-1".to_string()),
                 access_key: env_or_file("OXICLOUD_S3_ACCESS_KEY")
                     .unwrap_or_else(|e| panic!("{}", e))
                     .unwrap_or_default(),
                 secret_key: env_or_file("OXICLOUD_S3_SECRET_KEY")
                     .unwrap_or_else(|e| panic!("{}", e))
                     .unwrap_or_default(),
-                force_path_style: env::var("OXICLOUD_S3_FORCE_PATH_STYLE")
+                force_path_style: var("OXICLOUD_S3_FORCE_PATH_STYLE")
                     .map(|v| v.parse::<bool>().unwrap_or(false))
                     .unwrap_or(false),
             });
@@ -5893,21 +5875,21 @@ impl AppConfig {
 
         // Azure Blob Storage configuration
         if config.storage.backend == StorageBackendType::Azure {
-            let container = env::var("OXICLOUD_AZURE_CONTAINER").unwrap_or_default();
+            let container = var("OXICLOUD_AZURE_CONTAINER").unwrap_or_default();
             if container.is_empty() {
                 tracing::warn!(
                     "OXICLOUD_STORAGE_BACKEND=azure but OXICLOUD_AZURE_CONTAINER is not set"
                 );
             }
             config.storage.azure = Some(AzureStorageConfig {
-                account_name: env::var("OXICLOUD_AZURE_ACCOUNT_NAME").unwrap_or_default(),
+                account_name: var("OXICLOUD_AZURE_ACCOUNT_NAME").unwrap_or_default(),
                 account_key: env_or_file("OXICLOUD_AZURE_ACCOUNT_KEY")
                     .unwrap_or_else(|e| panic!("{}", e))
                     .unwrap_or_default(),
                 container,
                 sas_token: env_or_file("OXICLOUD_AZURE_SAS_TOKEN")
                     .unwrap_or_else(|e| panic!("{}", e)),
-                endpoint_url: env::var("OXICLOUD_AZURE_ENDPOINT_URL").ok(),
+                endpoint_url: var("OXICLOUD_AZURE_ENDPOINT_URL").ok(),
             });
         }
 
@@ -5920,22 +5902,22 @@ impl AppConfig {
         // why. Match the let-chain the other boolean knobs use: an
         // unparseable value leaves the default alone instead of inverting
         // it.
-        if let Ok(parsed) = env::var("OXICLOUD_STORAGE_CACHE_ENABLED").map(|v| v.parse::<bool>())
+        if let Ok(parsed) = var("OXICLOUD_STORAGE_CACHE_ENABLED").map(|v| v.parse::<bool>())
             && let Ok(val) = parsed
         {
             config.storage.cache.enabled = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_STORAGE_CACHE_MAX_SIZE")
+        if let Ok(v) = var("OXICLOUD_STORAGE_CACHE_MAX_SIZE")
             && let Ok(bytes) = v.parse::<u64>()
         {
             config.storage.cache.max_size_bytes = bytes;
         }
-        if let Ok(v) = env::var("OXICLOUD_STORAGE_CACHE_PATH") {
+        if let Ok(v) = var("OXICLOUD_STORAGE_CACHE_PATH") {
             config.storage.cache.cache_path = Some(v);
         }
 
         // Encryption configuration
-        if let Ok(v) = env::var("OXICLOUD_STORAGE_ENCRYPTION_ENABLED") {
+        if let Ok(v) = var("OXICLOUD_STORAGE_ENCRYPTION_ENABLED") {
             config.storage.encryption.enabled = v.parse::<bool>().unwrap_or(false);
         }
         if let Some(v) =
@@ -5945,25 +5927,25 @@ impl AppConfig {
         }
 
         // Retry configuration
-        if let Ok(v) = env::var("OXICLOUD_STORAGE_RETRY_ENABLED") {
+        if let Ok(v) = var("OXICLOUD_STORAGE_RETRY_ENABLED") {
             config.storage.retry.enabled = v.parse::<bool>().unwrap_or(true);
         }
-        if let Ok(v) = env::var("OXICLOUD_STORAGE_RETRY_MAX_RETRIES")
+        if let Ok(v) = var("OXICLOUD_STORAGE_RETRY_MAX_RETRIES")
             && let Ok(n) = v.parse::<u32>()
         {
             config.storage.retry.max_retries = n;
         }
-        if let Ok(v) = env::var("OXICLOUD_STORAGE_RETRY_INITIAL_BACKOFF_MS")
+        if let Ok(v) = var("OXICLOUD_STORAGE_RETRY_INITIAL_BACKOFF_MS")
             && let Ok(n) = v.parse::<u64>()
         {
             config.storage.retry.initial_backoff_ms = n;
         }
-        if let Ok(v) = env::var("OXICLOUD_STORAGE_RETRY_MAX_BACKOFF_MS")
+        if let Ok(v) = var("OXICLOUD_STORAGE_RETRY_MAX_BACKOFF_MS")
             && let Ok(n) = v.parse::<u64>()
         {
             config.storage.retry.max_backoff_ms = n;
         }
-        if let Ok(v) = env::var("OXICLOUD_STORAGE_RETRY_BACKOFF_MULTIPLIER")
+        if let Ok(v) = var("OXICLOUD_STORAGE_RETRY_BACKOFF_MULTIPLIER")
             && let Ok(n) = v.parse::<f64>()
         {
             config.storage.retry.backoff_multiplier = n;
@@ -5985,7 +5967,7 @@ impl AppConfig {
                 &mut config.storage.timeout.write,
             ),
         ] {
-            if let Ok(v) = env::var(var)
+            if let Ok(v) = crate::common::config::var(var)
                 && let Ok(n) = v.parse::<u64>()
             {
                 *slot = (n > 0).then(|| std::time::Duration::from_millis(n));
@@ -5993,13 +5975,13 @@ impl AppConfig {
         }
 
         // OIDC configuration
-        if let Ok(v) = env::var("OXICLOUD_OIDC_ENABLED") {
+        if let Ok(v) = var("OXICLOUD_OIDC_ENABLED") {
             config.oidc.enabled = v.parse::<bool>().unwrap_or(false);
         }
-        if let Ok(v) = env::var("OXICLOUD_OIDC_ISSUER_URL") {
+        if let Ok(v) = var("OXICLOUD_OIDC_ISSUER_URL") {
             config.oidc.issuer_url = v;
         }
-        if let Ok(v) = env::var("OXICLOUD_OIDC_CLIENT_ID") {
+        if let Ok(v) = var("OXICLOUD_OIDC_CLIENT_ID") {
             config.oidc.client_id = v;
         }
         // Supports OXICLOUD_OIDC_CLIENT_SECRET or OXICLOUD_OIDC_CLIENT_SECRET_FILE (Docker Secrets style)
@@ -6008,34 +5990,34 @@ impl AppConfig {
             Ok(Some(v)) => config.oidc.client_secret = v,
             _ => {}
         }
-        if let Ok(v) = env::var("OXICLOUD_OIDC_REDIRECT_URI") {
+        if let Ok(v) = var("OXICLOUD_OIDC_REDIRECT_URI") {
             config.oidc.redirect_uri = v;
         }
-        if let Ok(v) = env::var("OXICLOUD_OIDC_SCOPES") {
+        if let Ok(v) = var("OXICLOUD_OIDC_SCOPES") {
             config.oidc.scopes = v;
         }
-        if let Ok(v) = env::var("OXICLOUD_OIDC_FRONTEND_URL") {
+        if let Ok(v) = var("OXICLOUD_OIDC_FRONTEND_URL") {
             config.oidc.frontend_url = v;
         }
-        if let Ok(v) = env::var("OXICLOUD_OIDC_AUTO_PROVISION") {
+        if let Ok(v) = var("OXICLOUD_OIDC_AUTO_PROVISION") {
             config.oidc.auto_provision = v.parse::<bool>().unwrap_or(true);
         }
-        if let Ok(v) = env::var("OXICLOUD_OIDC_AUTO_LINK_EMAIL_MATCH") {
+        if let Ok(v) = var("OXICLOUD_OIDC_AUTO_LINK_EMAIL_MATCH") {
             config.oidc.auto_link_email_match = v.parse::<bool>().unwrap_or(true);
         }
-        if let Ok(v) = env::var("OXICLOUD_OIDC_ADMIN_GROUPS") {
+        if let Ok(v) = var("OXICLOUD_OIDC_ADMIN_GROUPS") {
             config.oidc.admin_groups = v;
         }
-        if let Ok(v) = env::var("OXICLOUD_OIDC_GROUPS_CLAIM") {
+        if let Ok(v) = var("OXICLOUD_OIDC_GROUPS_CLAIM") {
             config.oidc.groups_claim = v;
         }
-        if let Ok(v) = env::var("OXICLOUD_OIDC_ALLOWED_GROUPS") {
+        if let Ok(v) = var("OXICLOUD_OIDC_ALLOWED_GROUPS") {
             config.oidc.allowed_groups = v;
         }
-        if let Ok(v) = env::var("OXICLOUD_OIDC_DISABLE_PASSWORD_LOGIN") {
+        if let Ok(v) = var("OXICLOUD_OIDC_DISABLE_PASSWORD_LOGIN") {
             config.oidc.disable_password_login = v.parse::<bool>().unwrap_or(false);
         }
-        if let Ok(v) = env::var("OXICLOUD_OIDC_PROVIDER_NAME") {
+        if let Ok(v) = var("OXICLOUD_OIDC_PROVIDER_NAME") {
             config.oidc.provider_name = v;
         }
 
@@ -6052,10 +6034,10 @@ impl AppConfig {
         }
 
         // WOPI configuration
-        if let Ok(v) = env::var("OXICLOUD_WOPI_ENABLED") {
+        if let Ok(v) = var("OXICLOUD_WOPI_ENABLED") {
             config.wopi.enabled = v.parse::<bool>().unwrap_or(false);
         }
-        if let Ok(v) = env::var("OXICLOUD_WOPI_DISCOVERY_URL") {
+        if let Ok(v) = var("OXICLOUD_WOPI_DISCOVERY_URL") {
             config.wopi.discovery_url = v;
         }
         // Supports OXICLOUD_WOPI_SECRET or OXICLOUD_WOPI_SECRET_FILE (Docker Secrets style)
@@ -6064,18 +6046,18 @@ impl AppConfig {
             Ok(Some(v)) => config.wopi.secret = v,
             _ => {}
         }
-        if let Ok(v) = env::var("OXICLOUD_WOPI_TOKEN_TTL_SECS")
+        if let Ok(v) = var("OXICLOUD_WOPI_TOKEN_TTL_SECS")
             && let Ok(val) = v.parse::<i64>()
         {
             config.wopi.token_ttl_secs = val;
         }
-        if let Ok(v) = env::var("OXICLOUD_WOPI_LOCK_TTL_SECS")
+        if let Ok(v) = var("OXICLOUD_WOPI_LOCK_TTL_SECS")
             && let Ok(val) = v.parse::<u64>()
         {
             config.wopi.lock_ttl_secs = val;
         }
-        config.wopi.base_url = non_empty_url(env::var("OXICLOUD_WOPI_BASE_URL"));
-        config.wopi.public_base_url = non_empty_url(env::var("OXICLOUD_WOPI_PUBLIC_BASE_URL"));
+        config.wopi.base_url = non_empty_url(var("OXICLOUD_WOPI_BASE_URL"));
+        config.wopi.public_base_url = non_empty_url(var("OXICLOUD_WOPI_PUBLIC_BASE_URL"));
 
         // WOPI secret fallback: use JWT secret if WOPI secret not set
         if config.wopi.enabled && config.wopi.secret.is_empty() {
@@ -6089,10 +6071,10 @@ impl AppConfig {
         // alias so pre-feat/feature-flags configs keep working; a boot WARN
         // nudges operators to the new name. Canonical wins over alias when
         // both are set.
-        let nc_enabled_legacy = env::var("OXICLOUD_NEXTCLOUD_ENABLED")
+        let nc_enabled_legacy = var("OXICLOUD_NEXTCLOUD_ENABLED")
             .ok()
             .and_then(|v| v.parse::<bool>().ok());
-        let nc_enabled_canonical = env::var("OXICLOUD_ENABLE_NEXTCLOUD")
+        let nc_enabled_canonical = var("OXICLOUD_ENABLE_NEXTCLOUD")
             .ok()
             .and_then(|v| v.parse::<bool>().ok());
         if nc_enabled_legacy.is_some() && nc_enabled_canonical.is_none() {
@@ -6110,38 +6092,38 @@ impl AppConfig {
         }
 
         // DAV protocol flags — canonical shape, no legacy alias to carry.
-        if let Ok(v) = env::var("OXICLOUD_ENABLE_WEBDAV")
+        if let Ok(v) = var("OXICLOUD_ENABLE_WEBDAV")
             && let Ok(parsed) = v.parse::<bool>()
         {
             config.features.enable_webdav = parsed;
         }
-        if let Ok(v) = env::var("OXICLOUD_ENABLE_CALDAV")
+        if let Ok(v) = var("OXICLOUD_ENABLE_CALDAV")
             && let Ok(parsed) = v.parse::<bool>()
         {
             config.features.enable_caldav = parsed;
         }
-        if let Ok(v) = env::var("OXICLOUD_ENABLE_CARDDAV")
+        if let Ok(v) = var("OXICLOUD_ENABLE_CARDDAV")
             && let Ok(parsed) = v.parse::<bool>()
         {
             config.features.enable_carddav = parsed;
         }
-        if let Ok(v) = env::var("OXICLOUD_ENABLE_CONTACTS")
+        if let Ok(v) = var("OXICLOUD_ENABLE_CONTACTS")
             && let Ok(parsed) = v.parse::<bool>()
         {
             config.features.enable_contacts = parsed;
         }
-        if let Ok(v) = env::var("OXICLOUD_ENABLE_CALENDARS")
+        if let Ok(v) = var("OXICLOUD_ENABLE_CALENDARS")
             && let Ok(parsed) = v.parse::<bool>()
         {
             config.features.enable_calendars = parsed;
         }
-        if let Ok(v) = env::var("OXICLOUD_NEXTCLOUD_INSTANCE_ID") {
+        if let Ok(v) = var("OXICLOUD_NEXTCLOUD_INSTANCE_ID") {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
                 config.nextcloud.instance_id = trimmed.to_string();
             }
         }
-        if let Ok(v) = env::var("OXICLOUD_NEXTCLOUD_VERSION") {
+        if let Ok(v) = var("OXICLOUD_NEXTCLOUD_VERSION") {
             // Expected format: "28.0.4"
             let parts: Vec<&str> = v.trim().splitn(3, '.').collect();
             if parts.len() == 3
@@ -6157,15 +6139,15 @@ impl AppConfig {
 
         // SMTP configuration. `HOST` empty = feature disabled — every
         // endpoint that needs email returns 503 in that state.
-        if let Ok(v) = env::var("OXICLOUD_SMTP_HOST") {
+        if let Ok(v) = var("OXICLOUD_SMTP_HOST") {
             config.smtp.host = v.trim().to_string();
         }
-        if let Ok(v) = env::var("OXICLOUD_SMTP_PORT")
+        if let Ok(v) = var("OXICLOUD_SMTP_PORT")
             && let Ok(p) = v.parse::<u16>()
         {
             config.smtp.port = p;
         }
-        if let Ok(v) = env::var("OXICLOUD_SMTP_USER") {
+        if let Ok(v) = var("OXICLOUD_SMTP_USER") {
             config.smtp.user = v;
         }
         // Supports OXICLOUD_SMTP_PASS or OXICLOUD_SMTP_PASS_FILE (Docker Secrets style)
@@ -6174,15 +6156,15 @@ impl AppConfig {
             Ok(Some(v)) => config.smtp.pass = v,
             _ => {}
         }
-        if let Ok(v) = env::var("OXICLOUD_SMTP_FROM") {
+        if let Ok(v) = var("OXICLOUD_SMTP_FROM") {
             config.smtp.from = v;
         }
-        if let Ok(v) = env::var("OXICLOUD_SMTP_TLS")
+        if let Ok(v) = var("OXICLOUD_SMTP_TLS")
             && let Some(mode) = SmtpTlsMode::parse(&v)
         {
             config.smtp.tls = mode;
         }
-        if let Ok(v) = env::var("OXICLOUD_SMTP_MOCK") {
+        if let Ok(v) = var("OXICLOUD_SMTP_MOCK") {
             config.smtp.mock = v == "true" || v == "1";
         }
 
@@ -6198,7 +6180,7 @@ impl AppConfig {
         // deprecated alias for `OXICLOUD_MAGIC_LINK_INVITE_TTL_HOURS`.
         // Existing deployments keep working with their old env var;
         // the new explicit var wins if both are set.
-        if let Ok(v) = env::var("OXICLOUD_MAGIC_LINK_TTL_HOURS")
+        if let Ok(v) = var("OXICLOUD_MAGIC_LINK_TTL_HOURS")
             && let Ok(h) = v.parse::<u64>()
             && h > 0
         {
@@ -6209,41 +6191,41 @@ impl AppConfig {
             );
             config.magic_link.invite_ttl_hours = h;
         }
-        if let Ok(v) = env::var("OXICLOUD_MAGIC_LINK_INVITE_TTL_HOURS")
+        if let Ok(v) = var("OXICLOUD_MAGIC_LINK_INVITE_TTL_HOURS")
             && let Ok(h) = v.parse::<u64>()
             && h > 0
         {
             config.magic_link.invite_ttl_hours = h;
         }
-        if let Ok(v) = env::var("OXICLOUD_MAGIC_LINK_LOGIN_TTL_MINUTES")
+        if let Ok(v) = var("OXICLOUD_MAGIC_LINK_LOGIN_TTL_MINUTES")
             && let Ok(m) = v.parse::<u64>()
             && m > 0
         {
             config.magic_link.login_ttl_minutes = m;
         }
-        if let Ok(v) = env::var("OXICLOUD_ALLOW_EXTERNAL_USERS") {
+        if let Ok(v) = var("OXICLOUD_ALLOW_EXTERNAL_USERS") {
             config.magic_link.allow_external_users = v.parse::<bool>().unwrap_or(true);
         }
-        if let Ok(v) = env::var("OXICLOUD_EXTERNAL_EMAIL_DOMAINS") {
+        if let Ok(v) = var("OXICLOUD_EXTERNAL_EMAIL_DOMAINS") {
             config.magic_link.allowed_email_domains = v
                 .split(',')
                 .map(|d| d.trim().to_ascii_lowercase())
                 .filter(|d| !d.is_empty())
                 .collect();
         }
-        if let Ok(v) = env::var("OXICLOUD_MAGIC_LINK_INVITE_PER_CALLER_PER_HOUR")
+        if let Ok(v) = var("OXICLOUD_MAGIC_LINK_INVITE_PER_CALLER_PER_HOUR")
             && let Ok(n) = v.parse::<u32>()
             && n > 0
         {
             config.magic_link.invite_per_caller_per_hour = n;
         }
-        if let Ok(v) = env::var("OXICLOUD_MAGIC_LINK_SEND_PER_EMAIL_PER_HOUR")
+        if let Ok(v) = var("OXICLOUD_MAGIC_LINK_SEND_PER_EMAIL_PER_HOUR")
             && let Ok(n) = v.parse::<u32>()
             && n > 0
         {
             config.magic_link.send_per_email_per_hour = n;
         }
-        if let Ok(v) = env::var("OXICLOUD_MAGIC_LINK_SEND_PER_IP_PER_HOUR")
+        if let Ok(v) = var("OXICLOUD_MAGIC_LINK_SEND_PER_IP_PER_HOUR")
             && let Ok(n) = v.parse::<u32>()
             && n > 0
         {
@@ -6254,7 +6236,7 @@ impl AppConfig {
         // Warn once at boot so operators know to migrate before we drop
         // the old var. Kept indefinitely for compat, but the encouraged
         // form is the vector.
-        if let Ok(v) = env::var("OXICLOUD_MAGIC_LINK_OPEN_TO_PASSWORD_USERS") {
+        if let Ok(v) = var("OXICLOUD_MAGIC_LINK_OPEN_TO_PASSWORD_USERS") {
             let enabled = v == "true" || v == "1";
             config.magic_link.open_to_password_users = enabled;
             if enabled
@@ -6273,11 +6255,11 @@ impl AppConfig {
                  Use `OXICLOUD_AUTH_POLICIES=permit_magic_link_for_password_users` instead."
             );
         }
-        if let Ok(v) = env::var("OXICLOUD_NOTIFY_INTERNAL_USERS_ON_SHARE") {
+        if let Ok(v) = var("OXICLOUD_NOTIFY_INTERNAL_USERS_ON_SHARE") {
             config.magic_link.notify_internal_users_on_share = v == "true" || v == "1";
         }
 
-        if let Ok(v) = env::var("OXICLOUD_DEFAULT_LOCALE") {
+        if let Ok(v) = var("OXICLOUD_DEFAULT_LOCALE") {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
                 config.i18n.default_locale = trimmed.to_string();
@@ -6350,7 +6332,7 @@ impl AppConfig {
     ///    treat it as a full origin and do **not** prepend a scheme or append a port.
     /// 3. Otherwise, fall back to `http://{server_host}:{server_port}`.
     pub fn base_url(&self) -> String {
-        if let Ok(explicit) = std::env::var("OXICLOUD_BASE_URL") {
+        if let Ok(explicit) = var("OXICLOUD_BASE_URL") {
             return explicit.trim_end_matches('/').to_string();
         }
 
@@ -6387,7 +6369,7 @@ impl AppConfig {
 pub fn server_base_path() -> &'static str {
     static BASE_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     BASE_PATH.get_or_init(|| {
-        std::env::var("OXICLOUD_BASE_PATH")
+        var("OXICLOUD_BASE_PATH")
             .map(|raw| parse_base_path(&raw))
             .unwrap_or_default()
     })
@@ -6819,7 +6801,7 @@ mod tests {
         // Only meaningful when OXICLOUD_BASE_URL is unset; the explicit
         // var (checked first in base_url) is documented to already
         // include the prefix. Avoid env mutation in tests — skip if set.
-        if std::env::var("OXICLOUD_BASE_URL").is_err() {
+        if var("OXICLOUD_BASE_URL").is_err() {
             assert_eq!(config.base_url(), "http://127.0.0.1:8086/enoiko");
         }
     }
