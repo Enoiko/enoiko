@@ -27,13 +27,11 @@
     OXICLOUD_DB_MAX_CONNECTIONS=${builtins.toString cfg.database.maxConnections}
     OXICLOUD_DB_MIN_CONNECTIONS=${builtins.toString cfg.database.minConnections}
 
-    OXICLOUD_ENABLE_AUTH=${lib.boolToString cfg.auth.enable}
     OXICLOUD_JWT_SECRET=${builtins.readFile cfg.auth.jwtSecret.file}
 
     OXICLOUD_ACCESS_TOKEN_EXPIRY_SECS=${builtins.toString cfg.auth.accessTokenExpirySecs}
     OXICLOUD_REFRESH_TOKEN_EXPIRY_SECS=${builtins.toString cfg.auth.refreshTokenExpirySecs}
 
-    OXICLOUD_ENABLE_USER_STORAGE_QUOTAS=${lib.boolToString cfg.features.userStorageQuotas}
     OXICLOUD_ENABLE_FILE_SHARING=${lib.boolToString cfg.features.fileSharing}
     OXICLOUD_ENABLE_TRASH=${lib.boolToString cfg.features.trash}
     OXICLOUD_ENABLE_SEARCH=${lib.boolToString cfg.features.search}
@@ -139,7 +137,7 @@ in {
       enable = lib.mkOption {
         type = lib.types.bool;
         default = true;
-        description = "Enable authentication";
+        description = "No effect: authentication is always on";
       };
 
       jwtSecret.file = lib.mkOption {
@@ -165,7 +163,7 @@ in {
       userStorageQuotas = lib.mkOption {
         type = lib.types.bool;
         default = false;
-        description = "Per-user storage quotas";
+        description = "No effect: quotas are set with OXICLOUD_DEFAULT_USER_QUOTA_BYTES";
       };
 
       fileSharing = lib.mkOption {
