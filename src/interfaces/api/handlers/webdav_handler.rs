@@ -42,7 +42,9 @@ use crate::domain::services::external_mount_id::is_external_id;
 use crate::domain::services::path_service::normalize_storage_name;
 use crate::infrastructure::services::path_resolver_service::ResolvedResource;
 use crate::infrastructure::services::webdav_dead_property_store::{DeadPropertyStore, ResourceRef};
-use crate::interfaces::api::handlers::dav_paths::{find_create_target, find_resource};
+use crate::interfaces::api::handlers::dav_paths::{
+    find_create_target, find_resource, hidden_parent,
+};
 use crate::interfaces::api::handlers::sync_collection;
 use crate::interfaces::errors::AppError;
 use crate::interfaces::middleware::auth::AuthUser;
@@ -1937,9 +1939,8 @@ async fn handle_put(
     let mut current_etag: Option<String> = None;
     let mut current_content_hash: Option<String> = None;
     // A file inside a mount has no row to compare with (#919).
-    match find_create_target(&state, &path, drive_id)
-        .await?
-        .filter(|hit| !matches!(hit, ResolvedResource::File(f) if is_external_id(&f.id)))
+    let (path, existing) = find_create_target(&state, path, drive_id).await?;
+    match existing.filter(|hit| !matches!(hit, ResolvedResource::File(f) if is_external_id(&f.id)))
     {
         Some(ResolvedResource::File(f)) => {
             let file_uuid = Uuid::parse_str(&f.id)
@@ -1981,9 +1982,7 @@ async fn handle_put(
                             Resource::Folder(folder_uuid),
                         )
                         .await
-                        .map_err(|_| {
-                            AppError::conflict(format!("Parent folder not found: {}", parent_path))
-                        })?;
+                        .map_err(|e| hidden_parent(e, parent_path))?;
                 } else {
                     return Err(AppError::conflict(format!(
                         "Parent path is a file, not a collection: {}",
@@ -2653,9 +2652,7 @@ async fn handle_mkcol(
                             Resource::Folder(folder_uuid),
                         )
                         .await
-                        .map_err(|_| {
-                            AppError::conflict(format!("Parent folder not found: {}", parent_path))
-                        })?;
+                        .map_err(|e| hidden_parent(e, &parent_path))?;
                     Some(f.id)
                 }
                 Some(ResolvedResource::File(_)) => {
@@ -3347,7 +3344,7 @@ async fn handle_lock(
         Unmapped { parent_folder_id: Option<String> },
     }
 
-    let existing = find_create_target(&state, &path, drive_id).await?;
+    let (path, existing) = find_create_target(&state, path, drive_id).await?;
     let target = if let Some(ResolvedResource::Folder(folder)) = &existing {
         let uuid = Uuid::parse_str(&folder.id)
             .map_err(|e| AppError::internal_error(format!("Folder id is not a UUID: {e}")))?;

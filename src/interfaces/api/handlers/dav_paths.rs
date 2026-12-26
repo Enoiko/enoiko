@@ -5,9 +5,10 @@ use uuid::Uuid;
 use crate::application::ports::file_ports::FileRetrievalUseCase;
 use crate::application::ports::folder_ports::FolderUseCase;
 use crate::common::di::AppState;
-use crate::domain::errors::{DomainError, found};
+use crate::domain::errors::{DomainError, ErrorKind, found};
 use crate::domain::services::path_service::normalize_storage_name;
 use crate::infrastructure::services::path_resolver_service::ResolvedResource;
+use crate::interfaces::errors::AppError;
 
 /// Percent-decode a DAV path segment by segment (#315).
 ///
@@ -58,20 +59,39 @@ pub(crate) async fn find_resource(
     Ok(found(file.await)?.map(ResolvedResource::File))
 }
 
-/// [`find_resource`] for a request that creates `path` if it is free. New names
-/// are stored NFC, so the NFC spelling must be free as well: a LOCK on the NFD
-/// spelling of a folder created a file beside it.
+/// [`find_resource`] for a request that creates `path` if it is free, with the
+/// path to go on with. New names are stored NFC, so a name that is taken in that
+/// spelling is not free, and its lock and its parent are found by it too.
 pub(crate) async fn find_create_target(
     state: &Arc<AppState>,
-    path: &str,
+    path: String,
     drive_id: Uuid,
-) -> Result<Option<ResolvedResource>, DomainError> {
-    let hit = find_resource(state, path, drive_id).await?;
-    let stored = normalize_storage_name(path);
-    if hit.is_none() && stored != path {
-        return find_resource(state, &stored, drive_id).await;
+) -> Result<(String, Option<ResolvedResource>), DomainError> {
+    let stored = normalize_storage_name(&path);
+    if stored != path
+        && let Some(hit) = find_resource(state, &stored, drive_id).await?
+    {
+        return Ok((stored, Some(hit)));
     }
-    Ok(hit)
+    if let Some(hit) = find_resource(state, &path, drive_id).await? {
+        return Ok((path, Some(hit)));
+    }
+    // Free: only the new name itself will be normalized.
+    let path = match path.rsplit_once('/') {
+        Some((parent, name)) => format!("{parent}/{}", normalize_storage_name(name)),
+        None => stored,
+    };
+    Ok((path, None))
+}
+
+/// No right to see the parent looks like no parent; a check that failed does not.
+pub(crate) fn hidden_parent(err: DomainError, parent_path: &str) -> AppError {
+    match err.kind {
+        ErrorKind::NotFound | ErrorKind::AccessDenied => {
+            AppError::conflict(format!("Parent folder not found: {parent_path}"))
+        }
+        _ => err.into(),
+    }
 }
 
 /// Refuse a same-drive MOVE/COPY whose source and destination overlap
@@ -640,6 +660,11 @@ mod failed_lookup_tests {
         let f = Fixture::new("lookup_nfd").await;
         assert_eq!(f.native(&f.state, "MKCOL", "%C3%A0", &[], "").await, 201);
         assert_eq!(f.native(&f.state, "PUT", "%C3%A8", &[], "e").await, 201);
+        assert_eq!(f.native(&f.state, "PUT", "%C3%A0/x", &[], "x").await, 201);
+        // Below an NFD folder name: refused after the whole upload.
+        let put = f.native(&f.state, "PUT", "a%CC%80/x", &[], "x").await;
+        let nc = f.nc(&f.state, "PUT", "a\u{300}/x", &[], "x").await;
+        assert!(put.is_success() && nc.is_success(), "{put} {nc}");
         let before = f.rows().await;
         let lock = f.native(&f.state, "LOCK", "a%CC%80", &[], LOCK).await;
         assert_eq!((lock.as_u16(), f.rows().await), (200, before.clone()));
@@ -647,7 +672,17 @@ mod failed_lookup_tests {
         let put = f.native(&f.state, "PUT", "e%CC%80", once, "x").await;
         assert_eq!((put.as_u16(), f.rows().await), (412, before.clone()));
         let put = f.nc(&f.state, "PUT", "e\u{300}", once, "x").await;
-        assert_eq!((put.as_u16(), f.rows().await), (412, before));
+        assert_eq!((put.as_u16(), f.rows().await), (412, before.clone()));
+        // The lock holds for both spellings.
+        assert_eq!(f.native(&f.state, "LOCK", "e%CC%80", &[], LOCK).await, 200);
+        for name in ["%C3%A8", "e%CC%80"] {
+            assert_eq!(
+                f.native(&f.state, "PUT", name, &[], "x").await,
+                423,
+                "{name}"
+            );
+        }
+        assert_eq!(f.rows().await, before);
         f.done().await;
     }
 

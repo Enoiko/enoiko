@@ -892,7 +892,9 @@ async fn handle_put(
     // bandwidth or disk I/O on a body the server is going to throw away.
     // The lookup is reused for the create-vs-update distinction below,
     // so this is also free of an extra DB hit.
-    let existing = match find_create_target(&state, &internal_path, chroot.drive_id).await? {
+    let (internal_path, existing) =
+        find_create_target(&state, internal_path, chroot.drive_id).await?;
+    let existing = match existing {
         Some(ResolvedResource::File(file)) => Some(file),
         Some(ResolvedResource::Folder(_)) => {
             return Err(AppError::bad_request("Cannot PUT to a directory"));
