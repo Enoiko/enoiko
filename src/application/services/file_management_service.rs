@@ -461,6 +461,13 @@ impl FileManagementService {
         target_folder_id: Option<&str>,
         caller_id: Uuid,
     ) -> Result<(), DomainError> {
+        // Would become a database row that hides the file on disk.
+        if !matches!(self.classify(file_id), ResolvedId::Regular)
+            || target_folder_id.is_some_and(|t| !matches!(self.classify(t), ResolvedId::Regular))
+        {
+            return Err(cross_boundary_move_err());
+        }
+
         // Copy = Read on the source file + Create on the target folder.
         self.require_file_perm(file_id, Permission::Read, caller_id)
             .await?;

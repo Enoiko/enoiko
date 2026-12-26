@@ -52,7 +52,7 @@ Overwrite: T
 [BasicAuth]
 {{username}}: {{ap_pw}}
 
-HTTP *
+HTTP 409
 
 GET {{base_url}}/webdav/hurl-move-mount/link.txt
 [BasicAuth]
@@ -99,6 +99,216 @@ GET {{base_url}}/webdav/hurl-move-mount/CASE-dav.txt
 HTTP 200
 [Asserts]
 body == "case-dav"
+
+
+# ── Overwrite: F keeps both files ───────────────────────────
+MOVE {{base_url}}/webdav/hurl-move-mount/one.txt
+Destination: {{base_url}}/webdav/hurl-move-mount/two.txt
+Overwrite: F
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 412
+
+MOVE {{base_url}}/remote.php/dav/files/{{username}}/hurl-move-mount/one.txt
+Destination: {{base_url}}/remote.php/dav/files/{{username}}/hurl-move-mount/two.txt
+Overwrite: F
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 412
+
+GET {{base_url}}/webdav/hurl-move-mount/one.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 200
+[Asserts]
+body == "one"
+
+GET {{base_url}}/webdav/hurl-move-mount/two.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 200
+[Asserts]
+body == "two"
+
+
+# COPY onto a mount entry: files cannot be copied into a mount, and must not
+# end up as a hidden database row in front of the file on disk.
+PUT {{base_url}}/webdav/hurl-copy-src.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+```
+copied
+```
+
+HTTP *
+
+COPY {{base_url}}/webdav/hurl-copy-src.txt
+Destination: {{base_url}}/webdav/hurl-move-mount/two.txt
+Overwrite: F
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 405
+
+COPY {{base_url}}/webdav/hurl-copy-src.txt
+Destination: {{base_url}}/webdav/hurl-move-mount/two.txt
+Overwrite: T
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 405
+
+GET {{base_url}}/webdav/hurl-move-mount/two.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 200
+[Asserts]
+body == "two"
+
+COPY {{base_url}}/webdav/hurl-copy-src.txt
+Destination: {{base_url}}/webdav/hurl-move-mount/new.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 405
+
+GET {{base_url}}/webdav/hurl-move-mount/new.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 404
+
+# An empty folder has no content to copy, but would replace what is there.
+MKCOL {{base_url}}/webdav/hurl-copy-dir
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 201
+
+COPY {{base_url}}/webdav/hurl-copy-dir
+Destination: {{base_url}}/webdav/hurl-move-mount/two.txt
+Depth: 0
+Overwrite: T
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 405
+
+GET {{base_url}}/webdav/hurl-move-mount/two.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 200
+[Asserts]
+body == "two"
+
+DELETE {{base_url}}/webdav/hurl-copy-dir
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 204
+
+DELETE {{base_url}}/webdav/hurl-copy-src.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP *
+
+
+# ── A database row left by a PUT into the mount ─────────────
+# A client saves as `x.tmp` and renames it over the real file: the file on disk
+# was deleted for a row that never reaches the disk.
+PUT {{base_url}}/webdav/hurl-move-mount/x.tmp
+[BasicAuth]
+{{username}}: {{ap_pw}}
+`row`
+
+HTTP *
+
+MOVE {{base_url}}/webdav/hurl-move-mount/x.tmp
+Destination: {{base_url}}/webdav/hurl-move-mount/two.txt
+Overwrite: T
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 405
+
+MOVE {{base_url}}/remote.php/dav/files/{{username}}/hurl-move-mount/x.tmp
+Destination: {{base_url}}/remote.php/dav/files/{{username}}/hurl-move-mount/two.txt
+Overwrite: T
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 405
+
+GET {{base_url}}/webdav/hurl-move-mount/two.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 200
+[Asserts]
+body == "two"
+
+MOVE {{base_url}}/webdav/hurl-move-mount/one.txt
+Destination: {{base_url}}/webdav/hurl-move-mount/x.tmp
+Overwrite: T
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 405
+
+GET {{base_url}}/webdav/hurl-move-mount/x.tmp
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 200
+[Asserts]
+body == "row"
+
+DELETE {{base_url}}/webdav/hurl-move-mount/x.tmp
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 204
+
+
+# ── Overwrite: T replaces the file ──────────────────────────
+MOVE {{base_url}}/webdav/hurl-move-mount/one.txt
+Destination: {{base_url}}/webdav/hurl-move-mount/two.txt
+Overwrite: T
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 204
+
+GET {{base_url}}/webdav/hurl-move-mount/two.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 200
+[Asserts]
+body == "one"
+
+MOVE {{base_url}}/remote.php/dav/files/{{username}}/hurl-move-mount/two.txt
+Destination: {{base_url}}/remote.php/dav/files/{{username}}/hurl-move-mount/three.txt
+Overwrite: T
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 204
+
+GET {{base_url}}/webdav/hurl-move-mount/three.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 200
+[Asserts]
+body == "one"
 
 
 # ── Teardown ────────────────────────────────────────────────
