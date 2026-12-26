@@ -368,6 +368,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // misconfigurations, and those lines are only emitted once a
     // subscriber is installed.
     init_tracing();
+    common::config::warn_unrecognised();
 
     // The config is loaded here, before the runtime exists, because the
     // runtime is sized from it.

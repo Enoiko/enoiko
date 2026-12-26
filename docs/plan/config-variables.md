@@ -17,7 +17,8 @@ how an operator chooses when a complaint becomes fatal — `--pedantic` refusing
 today what the next release will refuse, `--compat` accepting for one more
 release what this one has stopped accepting.
 
-> **Status:** the `_FILE` rule is done, the other two are open. It differs from
+> **Status:** the `_FILE` rule and the warning for unrecognised variables are done,
+> `--pedantic` / `--compat` are open. The `_FILE` rule differs from
 > the pre-pass described below: `config::var` and `config::is_set` resolve the
 > file when a setting is read, and nothing is written to the environment. Child
 > processes inherit that, and not showing them the secret is why operators use
