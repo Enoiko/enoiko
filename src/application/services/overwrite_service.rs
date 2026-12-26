@@ -81,6 +81,19 @@ impl OverwriteService {
     ) -> Result<(), DomainError> {
         let this = self.clone();
         run_to_completion(async move {
+            // A mount path is no identity: `A.txt` or a symlink can be the source
+            // itself, so nothing may be deleted ahead of the rename.
+            if is_external_id(source.id()) {
+                let parent = match &to {
+                    Destination::SameParent => None,
+                    // A drive's top level is outside every mount.
+                    Destination::Parent(parent) => Some(parent.as_deref().unwrap_or_default()),
+                };
+                return this
+                    .files
+                    .move_mount_entry(source.id(), parent, &name, replaced.is_some(), caller_id)
+                    .await;
+            }
             if replaced.is_some() {
                 this.check_move(&source, &to, caller_id).await?;
             }
