@@ -9,6 +9,7 @@ use crate::application::ports::resource_access_hook::ResourceAccessHook;
 use crate::application::ports::storage_ports::{FileReadPort, FileWritePort, StorageUsagePort};
 use crate::application::services::storage_usage_service::StorageUsageService;
 use crate::common::errors::{DomainError, ErrorKind};
+use crate::domain::errors::found;
 use crate::domain::services::authorization::{Permission, Resource, Subject};
 use crate::domain::services::name_conflict::ConflictPolicy;
 use crate::infrastructure::repositories::pg::FileBlobReadRepository;
@@ -666,10 +667,12 @@ impl FileUploadService {
         // drives).
         let parent_id = if path_normalized.contains('/') {
             if let Some(file_read) = &self.file_read {
-                file_read
-                    .get_parent_folder_id(path_normalized, drive_id)
-                    .await
-                    .ok()
+                // `None` is refused below; a failed lookup is not a bad request.
+                found(
+                    file_read
+                        .get_parent_folder_id(path_normalized, drive_id)
+                        .await,
+                )?
             } else {
                 None
             }
@@ -683,7 +686,7 @@ impl FileUploadService {
         //     parent Folder resource.
         //   * `parent_id.is_none()` → the write lands at the drive
         //     root (either the path was single-segment, or the
-        //     parent-folder lookup failed). We require Create on
+        //     parent folder does not exist). We require Create on
         //     the Drive itself — bundled with owner/editor/contributor
         //     role_grants, refused for viewer/commenter.
         let create_resource = match &parent_id {
