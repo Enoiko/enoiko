@@ -5,10 +5,13 @@ Most runtime variables use the `OXICLOUD_` prefix. A few build-time or allocator
 Every variable below can also be written in a TOML config file — the key is the name with the
 `OXICLOUD_` prefix dropped, lower-cased. See [toml.md](./toml.md).
 
-## Secrets from files (`*_FILE`)
+## Values from files (`*_FILE`)
 
-Every secret listed below can be supplied as **`<NAME>_FILE`** holding a path,
-instead of `<NAME>` holding the value. The server reads the file at boot.
+Every `OXICLOUD_*` variable on this page can be supplied as **`<NAME>_FILE`** holding a
+path, instead of `<NAME>` holding the value. The server reads the file at boot. It is meant
+for secrets, but there is no list to check: it works for all of them, including the
+per-backend `OXICLOUD_STORAGE_<name>_*` variables. The one exception is `OXICLOUD_CONFIG`,
+which already is a path.
 
 This exists because an environment variable is not private. Anyone who can run
 `docker inspect`, read `/proc/<pid>/environ`, or see the output of a crash
@@ -41,7 +44,7 @@ secrets:
 | `<NAME>` set, `<NAME>_FILE` unset | the value is used |
 | `<NAME>_FILE` set, `<NAME>` unset | the file's contents are used |
 | **both set** | **fatal at boot** — `FATAL: both <NAME> and <NAME>_FILE are set; set only one.` |
-| `<NAME>_FILE` set but unreadable | **fatal at boot**, naming the variable and the path |
+| `<NAME>_FILE` set but unreadable or empty | **fatal at boot**, naming the variable and the path |
 | neither set | the variable's normal default applies |
 
 Both failures stop the server rather than falling back, because a secret
@@ -51,36 +54,24 @@ configured and authenticates nobody.
 **Exactly one trailing line ending is stripped** — `\n`, `\r\n`, or a lone
 `\r`. Everything else is kept verbatim, including spaces and interior newlines,
 so a value written by `echo "$SECRET" > file` works and a multi-line key such as
-a PEM block is preserved. A file ending in two newlines keeps one.
+a PEM block is preserved. A file ending in two newlines keeps one. A file larger
+than 1 MiB is refused as unreadable: it is a wrong path. To give an empty value,
+use `<NAME>=`. A byte order mark at the start is refused too, because it would
+become part of the value.
 
 An unreadable-file error names the variable and the path but **never the
 value**, so it is safe in a log.
 
-### Which variables support it
+The value is not put into the environment, so programs the server starts, such as
+`ffmpeg`, do not inherit it.
 
-| variable | what it holds |
-|---|---|
-| `OXICLOUD_DB_CONNECTION_STRING` | PostgreSQL DSN, which embeds the password |
-| `OXICLOUD_JWT_SECRET` | session token signing key |
-| `OXICLOUD_OIDC_CLIENT_SECRET` | OIDC client secret |
-| `OXICLOUD_SMTP_PASS` | SMTP password |
-| `OXICLOUD_WOPI_SECRET` | WOPI shared secret |
-| `OXICLOUD_S3_ACCESS_KEY` | S3 access key |
-| `OXICLOUD_S3_SECRET_KEY` | S3 secret key |
-| `OXICLOUD_AZURE_ACCOUNT_KEY` | Azure storage account key |
-| `OXICLOUD_AZURE_SAS_TOKEN` | Azure SAS token |
-| `OXICLOUD_STORAGE_ENCRYPTION_KEY` | at-rest encryption key |
+The server checks all these files when it starts, also those of a backend that is
+not in `OXICLOUD_STORAGE_ENTRIES`. A subcommand such as `enoiko backup` checks only
+the ones it reads.
 
-The per-backend forms take `_FILE` too, where `<name>` is the backend's name:
-
-- `OXICLOUD_STORAGE_<name>_S3_ACCESS_KEY`
-- `OXICLOUD_STORAGE_<name>_S3_SECRET_KEY`
-- `OXICLOUD_STORAGE_<name>_AZURE_ACCOUNT_KEY`
-- `OXICLOUD_STORAGE_<name>_AZURE_SAS_TOKEN`
-- `OXICLOUD_STORAGE_<name>_ENCRYPTION_KEY`
-
-Variables not in this list have no `_FILE` form; setting one is ignored, not an
-error. They are the ones that are not secrets.
+A `<NAME>_FILE` whose `<NAME>` is not a setting is ignored, like any other unknown
+variable. `DATABASE_URL` and variables without the `OXICLOUD_` prefix have no
+`_FILE` form.
 
 ## Server
 
@@ -240,6 +231,7 @@ rather than as a visible error.
 | `OXICLOUD_ENABLE_MARKDOWN_COLLAB` | `true` | Collaborative editing of `.md` / `.txt` / code / config files (Yjs CRDT) over the message-bus WebSocket. **Requires `OXICLOUD_MESSAGEBUS_ENABLE=true`** — the CRDT data plane rides `/api/rt/ws`, so the boot refuses the contradictory combination (`enable_markdown_collab=true` with the bus off) rather than silently doing nothing. When `true`, the server wires `CollabSessionService` and the WS binary-frame branch routes Yjs sync/awareness/update frames to per-file actors backed by the `collab.doc_sessions` table; the FE mounts `CollabEditor` (CodeMirror 6 + `y-codemirror.next`) for text-shaped files, with peer cursors, per-file `can_write` gating from the subscribe ack, read-only-for-Viewers, graceful `rt.write_denied` on Update denial, and explicit flush on tab hide / unmount. Eviction surface covers `resource_deleted`, `grant_revoked`, `external_write` (WebDAV / WOPI / REST replace) and `doc_too_large` — all fire `rt.revoked` / `rt.write_denied` on the collab topic so attached editors transition to read-only within one tick. Reader seeds the CRDT from the file's current blob text on first attach; writer flushes back via a debouncer (defaults 15 s idle / 60 s max) so WebDAV / download / search see CRDT-current content within a bounded window. Per-frame AuthZ (`Read` on SYNC, `Update` on UPDATE) is enforced. Set to `false` only if you specifically don't want live Yjs routing — e.g. a read-only-clients-only deployment or one whose users write text files exclusively through external editors and expect last-write-wins semantics. Debouncer + idle-GC + doc-size-cap tuning knobs listed below. See `docs/plan/markdown-collab.md`. |
 | `OXICLOUD_ENABLE_VIDEO_THUMBNAILS` | `true` | Server-side single-frame thumbnail extraction from uploaded videos (one frame → WebP). Requires `ffmpeg` on `PATH` (override with `OXICLOUD_FFMPEG_PATH`). When true and ffmpeg is missing at boot, a WARN log is emitted and videos fall back to a placeholder icon. Set to `false` to skip the ffmpeg lookup entirely — useful on hosts where ffmpeg can't be installed, or when the client uploads video previews itself (some desktop/mobile clients generate thumbnails locally and POST them alongside the video). |
 | `OXICLOUD_FFMPEG_PATH` | `ffmpeg` (on PATH) | Absolute path to the ffmpeg binary. Ignored when `OXICLOUD_ENABLE_VIDEO_THUMBNAILS=false`. Useful for pinning a specific static build or when ffmpeg lives outside the default PATH. |
+| `OXICLOUD_THUMBNAIL_DECODE_CONCURRENCY` | all CPU cores (min 2) | Maximum number of images decoded in parallel for thumbnails. |
 | `OXICLOUD_VIDEO_THUMBNAIL_CONCURRENCY` | half the CPU cores (min 1) | Maximum number of ffmpeg extractions running in parallel. |
 | `OXICLOUD_VIDEO_THUMBNAIL_TIMEOUT_SECS` | `30` | Per-video ffmpeg timeout; a slower extraction is abandoned and the video gets a placeholder icon. |
 | `OXICLOUD_VIDEO_THUMBNAIL_MAX_MB` | `2048` | Largest video (in MB) streamed to a temp file for frame extraction; bigger files skip thumbnailing. |
