@@ -3073,19 +3073,19 @@ async fn handle_move(
                 .await
             {
                 Ok(parent) => {
-                    let parent_uuid = Uuid::parse_str(&parent.id).map_err(|_| {
-                        AppError::conflict(format!(
-                            "Destination parent not found: {}",
-                            dest_parent_path
-                        ))
-                    })?;
+                    // A folder inside a mount has no UUID, its rights are the mount's.
+                    let resource = state
+                        .mount_router
+                        .folder_authz_resource(&parent.id)
+                        .ok_or_else(|| {
+                            AppError::conflict(format!(
+                                "Destination parent not found: {}",
+                                dest_parent_path
+                            ))
+                        })?;
                     state
                         .authorization
-                        .require(
-                            Subject::User(user.id),
-                            Permission::Create,
-                            Resource::Folder(parent_uuid),
-                        )
+                        .require(Subject::User(user.id), Permission::Create, resource)
                         .await?;
                     Some(parent.id)
                 }
