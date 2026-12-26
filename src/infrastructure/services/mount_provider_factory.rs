@@ -44,7 +44,13 @@ impl MountProviderFactory for DefaultMountProviderFactory {
                     .get("read_only")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let provider = LocalFsMountProvider::new(path, read_only)?;
+                if !std::path::Path::new(path).is_dir() {
+                    return Err(DomainError::internal_error(
+                        "ExternalMount",
+                        format!("mount host path {path} is not an accessible directory"),
+                    ));
+                }
+                let provider = LocalFsMountProvider::new(path, read_only);
                 Ok(Arc::new(provider))
             }
             other => Err(DomainError::operation_not_supported(
@@ -116,7 +122,6 @@ mod tests {
                 )
                 .await,
         );
-        // Propagated from LocalFsMountProvider::new (canonicalize failure).
         assert_eq!(err.kind, ErrorKind::InternalError);
     }
 }

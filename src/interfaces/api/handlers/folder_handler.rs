@@ -1032,7 +1032,7 @@ mod mount_mapping_tests {
             drive_id: Uuid::new_v4(),
             read_only: false,
             mount_path: "Personal/Media".to_string(),
-            provider: Arc::new(LocalFsMountProvider::new(&path, false).unwrap()),
+            provider: Arc::new(LocalFsMountProvider::new(&path, false)),
         }
     }
 

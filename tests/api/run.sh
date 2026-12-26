@@ -723,6 +723,7 @@ HURL_FILES=( \
   "$API_DIR/external_mounts_rest.hurl" \
   "$API_DIR/external_mounts_webdav.hurl" \
   "$API_DIR/external_mounts_move.hurl" \
+  "$API_DIR/external_mounts_gone.hurl" \
   "$API_DIR/chunked_upload_cap.hurl" \
   "$API_DIR/nc_auth_failures.hurl" \
   "$API_DIR/dedup_create.hurl" \

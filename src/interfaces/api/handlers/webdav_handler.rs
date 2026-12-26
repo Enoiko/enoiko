@@ -643,6 +643,9 @@ async fn handle_propfind(
                 .authorization
                 .require(Subject::User(user.id), Permission::Read, resource)
                 .await?;
+            if depth_owned != "0" {
+                state.mount_router.check_reachable(&folder.id).await?;
+            }
             let folder_id = folder.id.clone();
             let quota = if propfind_request.wants_quota() {
                 state.resolve_webdav_quota(user.id, drive_id).await
