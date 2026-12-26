@@ -75,6 +75,9 @@ const MAX_COALESCE_MS: u64 = 250;
 /// enough that indexing resumes promptly.
 const WORKER_RESTART_BACKOFF_SECS: u64 = 5;
 
+/// Pause after a failed drain, longer than a graceful shutdown takes.
+const DRAIN_ERROR_PAUSE: Duration = Duration::from_secs(60);
+
 pub struct ContentIndexWorker {
     maintenance_pool: Arc<PgPool>,
     dedup: Arc<BlobHandler>,
@@ -178,6 +181,9 @@ impl ContentIndexWorker {
                     }
                     Err(e) => {
                         error!("Content-index drain failed (queue preserved, will retry): {e}");
+                        // A service stop cuts the extraction off before this
+                        // process ends; a retry until then would be the last one.
+                        tokio::time::sleep(DRAIN_ERROR_PAUSE).await;
                         break;
                     }
                 }
