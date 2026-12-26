@@ -389,6 +389,18 @@ pub trait FileWritePort: Send + Sync + 'static {
         expected_hash: Option<&str>,
     ) -> Result<(String, i64), DomainError>;
 
+    /// Gives a file stored as `application/octet-stream` the type of the content
+    /// it now has. No-op once the type is known or `content_hash` was replaced.
+    async fn set_type_if_generic(
+        &self,
+        _file_id: &str,
+        _name: &str,
+        _content_type: &str,
+        _content_hash: &str,
+    ) -> Result<(), DomainError> {
+        Ok(())
+    }
+
     /// Registers file metadata WITHOUT writing content to disk (write-behind).
     ///
     /// Returns `(File, PathBuf)` where `PathBuf` is the destination path for the

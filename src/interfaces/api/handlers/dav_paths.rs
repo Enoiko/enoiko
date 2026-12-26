@@ -650,4 +650,32 @@ mod failed_lookup_tests {
         assert_eq!((put.as_u16(), f.rows().await), (412, before));
         f.done().await;
     }
+
+    /// Enoiko #159: LOCK on a free name creates an empty file of unknown type,
+    /// and the PUT that brought the content left it `application/octet-stream`.
+    #[tokio::test]
+    async fn a_put_after_lock_sets_the_type() {
+        let f = Fixture::new("lookup_type").await;
+        let text: &[(&str, &str)] = &[("Content-Type", "text/plain")];
+        for name in ["notes", "memo"] {
+            assert_eq!(f.native(&f.state, "LOCK", name, &[], LOCK).await, 201);
+            // The lock would refuse the PUT; only the type matters here.
+            let locks = &f.state.webdav_lock_store;
+            let path = format!("{}/{name}", f.root.path.trim_matches('/'));
+            let lock = locks.get_by_path(f.root.drive_id, &path).unwrap();
+            assert!(locks.release(&lock.info.token));
+        }
+        let native = f.native(&f.state, "PUT", "notes", text, "hello").await;
+        let nc = f.nc(&f.state, "PUT", "memo", text, "hello").await;
+        assert!(native.is_success() && nc.is_success(), "{native} {nc}");
+        let types: Vec<(String, i16)> = sqlx::query_as(
+            "SELECT mime_type, category_order FROM storage.files WHERE name IN ('notes', 'memo')",
+        )
+        .fetch_all(&f.pool)
+        .await
+        .unwrap();
+        let want = crate::application::dtos::display_helpers::category_order_for("x", "text/plain");
+        assert_eq!(types, vec![("text/plain".to_string(), want); 2]);
+        f.done().await;
+    }
 }
