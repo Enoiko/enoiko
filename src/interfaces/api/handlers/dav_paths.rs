@@ -361,6 +361,9 @@ mod failed_lookup_tests {
     use crate::interfaces::nextcloud::session::{NcSession, SharedNcSession};
     use crate::interfaces::nextcloud::webdav_handler::handle_nc_webdav;
 
+    /// Method, path, extra headers, body.
+    type Case<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], &'a str);
+
     struct Fixture {
         state: Arc<AppState>,
         pool: PgPool,
@@ -536,7 +539,7 @@ mod failed_lookup_tests {
             };
             let keep: &[(&str, &str)] = &[("Destination", to), ("Overwrite", "F")];
             let replace: &[(&str, &str)] = &[("Destination", to), ("Overwrite", "T")];
-            let mut requests: Vec<(&str, &str, &[(&str, &str)], &str)> = vec![
+            let mut requests: Vec<Case<'_>> = vec![
                 ("PUT", "a.txt", &[("If-None-Match", "*")], "changed"),
                 ("PUT", "new.txt", &[], "new"),
                 ("PATCH", "a.txt", PATCH, "more"),
@@ -607,7 +610,7 @@ mod failed_lookup_tests {
         f.break_row("folders", "docs").await;
         let before = f.rows().await;
         let mut wrong = Vec::new();
-        let native: &[(&str, &str, &[(&str, &str)], &str)] = &[
+        let native: &[Case<'_>] = &[
             ("LOCK", "docs", &[], LOCK),
             ("LOCK", "b.txt", &[], LOCK),
             ("PUT", "docs/x.txt", &[], "x"),
@@ -635,7 +638,7 @@ mod failed_lookup_tests {
         }
         let files = "/remote.php/dav/files/lookup";
         let (to_b, to_docs) = (format!("{files}/b.txt"), format!("{files}/docs/a.txt"));
-        let nc: &[(&str, &str, &[(&str, &str)], &str)] = &[
+        let nc: &[Case<'_>] = &[
             ("MKCOL", "docs", &[], ""),
             ("MKCOL", "docs/x", &[], ""),
             ("PUT", "docs/x.txt", &[], "x"),
