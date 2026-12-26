@@ -200,6 +200,9 @@ pub const KNOWN: &[(&str, &str)] = &[
     ("storage", "OXICLOUD_STORAGE_RETRY_INITIAL_BACKOFF_MS"),
     ("storage", "OXICLOUD_STORAGE_RETRY_MAX_BACKOFF_MS"),
     ("storage", "OXICLOUD_STORAGE_RETRY_MAX_RETRIES"),
+    ("storage", "OXICLOUD_STORAGE_TIMEOUT_METADATA_MS"),
+    ("storage", "OXICLOUD_STORAGE_TIMEOUT_OPEN_MS"),
+    ("storage", "OXICLOUD_STORAGE_TIMEOUT_WRITE_MS"),
     ("storage", "OXICLOUD_STORAGE_USAGE_RECONCILE_SECS"),
     ("storage", "OXICLOUD_SYNC_LOG_MAX_ROWS_PER_COLLECTION"),
     ("storage", "OXICLOUD_SYNC_LOG_RETENTION_DAYS"),
@@ -266,6 +269,7 @@ pub const KNOWN: &[(&str, &str)] = &[
     ("features", "OXICLOUD_PLUGIN_MAX_MEMORY_PAGES"),
     ("features", "OXICLOUD_PLUGIN_TIMEOUT_MS"),
     ("features", "OXICLOUD_SEARCH_CACHE_MAX_BYTES"),
+    ("features", "OXICLOUD_THUMBNAIL_DECODE_CONCURRENCY"),
     ("features", "OXICLOUD_VIDEO_THUMBNAIL_CONCURRENCY"),
     ("features", "OXICLOUD_VIDEO_THUMBNAIL_MAX_MB"),
     ("features", "OXICLOUD_VIDEO_THUMBNAIL_TIMEOUT_SECS"),
@@ -306,6 +310,18 @@ pub const ENTRY_KEYS: &[&str] = &[
     "S3_SECRET_KEY",
 ];
 
+/// Whether `name` is a setting: one of [`KNOWN`], or a key of a storage entry.
+pub fn is_setting(name: &str) -> bool {
+    KNOWN.iter().any(|(_, var)| *var == name)
+        || name.strip_prefix("OXICLOUD_STORAGE_").is_some_and(|rest| {
+            ENTRY_KEYS.iter().any(|key| {
+                rest.strip_suffix(key)
+                    .and_then(|entry| entry.strip_suffix('_'))
+                    .is_some_and(|entry| !entry.is_empty())
+            })
+        })
+}
+
 /// What went wrong while reading a config file.
 #[derive(Debug)]
 pub enum ConfigFileError {
@@ -338,6 +354,11 @@ fn env_name(path: &[String]) -> String {
         name.push_str(&segment.to_uppercase());
     }
     name
+}
+
+/// `X_FILE` is another way to give `X`, not a setting of its own.
+fn setting_of(name: &str) -> &str {
+    name.strip_suffix("_FILE").unwrap_or(name)
 }
 
 /// Render a scalar the way the environment would carry it. Arrays join with
@@ -399,7 +420,7 @@ fn walk(
                     )));
                 }
                 let suffix = path[3].to_uppercase();
-                if !ENTRY_KEYS.contains(&suffix.as_str()) {
+                if !ENTRY_KEYS.contains(&setting_of(&suffix)) {
                     return Err(ConfigFileError::Schema(format!(
                         "`{dotted}` is not a storage-entry setting — expected one of {}",
                         ENTRY_KEYS.join(", ").to_lowercase()
@@ -415,7 +436,7 @@ fn walk(
             }
             let name = env_name(path);
             let section = &path[0];
-            match KNOWN.iter().find(|(_, var)| *var == name) {
+            match KNOWN.iter().find(|(_, var)| *var == setting_of(&name)) {
                 Some((owner, _)) if owner == section => {
                     out.insert(name, render(value, &dotted)?);
                 }
@@ -612,6 +633,33 @@ mod tests {
                 KNOWN.iter().any(|(s, _)| s == section),
                 "section {section} owns nothing"
             );
+        }
+    }
+
+    /// `X_FILE` is how an operator gives `X` as a file. A setting with such a
+    /// name could not be told apart from that.
+    #[test]
+    fn no_setting_ends_in_file() {
+        for name in KNOWN.iter().map(|(_, var)| var).chain(ENTRY_KEYS) {
+            assert!(!name.ends_with("_FILE"), "{name} uses the reserved suffix");
+        }
+    }
+
+    #[test]
+    fn every_key_has_a_file_form() {
+        let vars = flatten(
+            "[auth]\njwt_secret_file = \"/run/jwt\"\n\
+             [storage.entries.prod]\ns3_secret_key_file = \"/run/s3\"\n",
+        )
+        .expect("both are settings");
+        assert_eq!(vars["OXICLOUD_JWT_SECRET_FILE"], "/run/jwt");
+        assert_eq!(vars["OXICLOUD_STORAGE_prod_S3_SECRET_KEY_FILE"], "/run/s3");
+        for bad in [
+            "[auth]\nfoo_file = \"x\"\n",
+            "[server]\njwt_secret_file = \"x\"\n",
+            "[storage.entries.prod]\nfoo_file = \"x\"\n",
+        ] {
+            assert!(flatten(bad).is_err(), "{bad}");
         }
     }
 
