@@ -281,9 +281,16 @@ impl AdminSettingsService {
         }
         // Neither URL is part of the DTO; switching OIDC off stays possible.
         if dto.enabled {
-            self.load_effective_oidc_config()
-                .await?
-                .check_frontend_host()?;
+            let eff = self.load_effective_oidc_config().await?;
+            eff.check_frontend_host()?;
+            if eff.client_secret.is_empty() && dto.client_secret.as_deref().unwrap_or("").is_empty()
+            {
+                return Err(DomainError::new(
+                    ErrorKind::InvalidInput,
+                    "OidcSettings",
+                    "OIDC needs a client secret to be enabled",
+                ));
+            }
         }
         // #1001: refuse a bad path here, not at the next login. Blank = default.
         if let Some(ref v) = dto.groups_claim
