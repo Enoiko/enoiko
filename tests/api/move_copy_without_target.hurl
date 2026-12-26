@@ -188,9 +188,9 @@ Content-Type: application/json
 
 HTTP 400
 
-GET {{base_url}}/api/files/{{file_id}}/metadata
+GET {{base_url}}/api/folders/{{dir_id}}/resources
 Authorization: Bearer {{owner_token}}
 
 HTTP 200
 [Asserts]
-jsonpath "$.folder_id" == {{dir_id}}
+jsonpath "$.items[*].resource.id" contains {{file_id}}
