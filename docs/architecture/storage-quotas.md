@@ -2,11 +2,12 @@
 
 Enoiko supports per-user storage quotas to limit disk usage.
 
-## Enabling Quotas
+## Setting Quotas
 
-```bash
-OXICLOUD_ENABLE_USER_STORAGE_QUOTAS=true
-```
+Quotas are always on. An admin sets the quota of a user in the admin panel. New
+accounts start with `OXICLOUD_DEFAULT_USER_QUOTA_BYTES` or
+`OXICLOUD_DEFAULT_ADMIN_QUOTA_BYTES`, see
+[Environment Variables](../config/env.md).
 
 ## How It Works
 
