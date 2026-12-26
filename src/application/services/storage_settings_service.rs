@@ -82,7 +82,7 @@ impl StorageSettingsService {
 
     /// Apply environment variable overrides on top of a config.
     fn apply_env_overrides(e: &StorageConfig, config: &mut StorageConfig) {
-        if std::env::var("OXICLOUD_STORAGE_BACKEND").is_ok() {
+        if crate::common::config::var("OXICLOUD_STORAGE_BACKEND").is_ok() {
             config.backend = e.backend.clone();
         }
         // S3 env overrides — only apply if S3 config exists in env
@@ -95,22 +95,22 @@ impl StorageSettingsService {
                 secret_key: String::new(),
                 force_path_style: false,
             });
-            if std::env::var("OXICLOUD_S3_ENDPOINT_URL").is_ok() {
+            if crate::common::config::var("OXICLOUD_S3_ENDPOINT_URL").is_ok() {
                 s3.endpoint_url = env_s3.endpoint_url.clone();
             }
-            if std::env::var("OXICLOUD_S3_BUCKET").is_ok() {
+            if crate::common::config::var("OXICLOUD_S3_BUCKET").is_ok() {
                 s3.bucket = env_s3.bucket.clone();
             }
-            if std::env::var("OXICLOUD_S3_REGION").is_ok() {
+            if crate::common::config::var("OXICLOUD_S3_REGION").is_ok() {
                 s3.region = env_s3.region.clone();
             }
-            if crate::common::config::env_or_file_is_set("OXICLOUD_S3_ACCESS_KEY") {
+            if crate::common::config::is_set("OXICLOUD_S3_ACCESS_KEY") {
                 s3.access_key = env_s3.access_key.clone();
             }
-            if crate::common::config::env_or_file_is_set("OXICLOUD_S3_SECRET_KEY") {
+            if crate::common::config::is_set("OXICLOUD_S3_SECRET_KEY") {
                 s3.secret_key = env_s3.secret_key.clone();
             }
-            if std::env::var("OXICLOUD_S3_FORCE_PATH_STYLE").is_ok() {
+            if crate::common::config::var("OXICLOUD_S3_FORCE_PATH_STYLE").is_ok() {
                 s3.force_path_style = env_s3.force_path_style;
             }
         }

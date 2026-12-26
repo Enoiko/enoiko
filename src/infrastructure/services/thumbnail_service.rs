@@ -185,7 +185,7 @@ const STREAM_TO_TEMP_TIMEOUT: Duration = Duration::from_secs(120);
 /// with `OXICLOUD_THUMBNAIL_DECODE_CONCURRENCY`. `available_parallelism()`
 /// respects cgroup limits (Docker/K8s) and CPU affinity masks.
 fn max_concurrent_decodes() -> usize {
-    if let Some(n) = std::env::var(DECODE_CONCURRENCY_ENV)
+    if let Some(n) = crate::common::config::var(DECODE_CONCURRENCY_ENV)
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n >= 1)

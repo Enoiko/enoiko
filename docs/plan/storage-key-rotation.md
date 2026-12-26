@@ -146,11 +146,10 @@ bytes at position 0 discriminate them safely:
 | anything else | legacy | apply entry config: raw plaintext if no encryption pair, single-key AES-GCM decode with the head pair if encryption is set (by construction pre-v1 used one key, and any pair-list produced by upgrading from a pre-v1 config keeps that key at the head) |
 
 Collision probability of legacy bytes accidentally matching `"OXCPT"` at
-position 0 is 2⁻⁴⁰ per blob. If a match does happen, the read continues into
-the v1 path, fails at version/key_fp check with `UnsupportedBlobVersion` or
-`NoKeyForBlob`, and returns a hard error. **Never silent corruption.** For
-context: on a 10 M-blob deployment, expected number of collision hard-errors
-across the lifetime of legacy files is ~10⁻⁵ blobs. Effectively never.
+position 0 is 2⁻⁴⁰ per blob, but uploaded content can start with a whole v1
+frame on purpose (a copy of a blob store). So the read first compares the raw
+bytes with the blob's own BLAKE3 and returns them as they are on a match; only
+then does it enter the v1 path. **Never silent corruption.**
 
 Properties this buys us:
 
