@@ -818,7 +818,9 @@ async fn handle_put(
         contact_svc
             .get_contact_by_uid(address_book_id, uid, user.id)
             .await
-            .unwrap_or_default()
+            // A failed lookup is not a missing contact: that stored the card a
+            // second time, whatever If-None-Match said (#188).
+            .map_err(AppError::from)?
     } else {
         None
     };
@@ -992,15 +994,11 @@ async fn handle_delete(
             .await
             .map_err(AppError::from)?;
 
-        // RFC 7232 on DELETE: the target is the contact addressed by the
-        // path (`<UID>.vcf`). A missing contact with If-Match is 412 rather
-        // than 404, as the precondition is evaluated first.
-        if !preconditions.is_empty() {
-            preconditions.check(contact.as_ref().map(|c| c.etag.as_str()))?;
-        }
-
+        // A missing contact is 404, with If-Match, too: preconditions only
+        // count if the request would succeed (RFC 7232 §5).
         let contact = contact
             .ok_or_else(|| AppError::not_found(format!("Contact not found: {}", contact_uid)))?;
+        preconditions.check(Some(&contact.etag))?;
 
         contact_svc
             .delete_contact(&contact.id, user.id)
