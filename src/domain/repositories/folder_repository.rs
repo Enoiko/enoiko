@@ -202,6 +202,22 @@ pub trait FolderRepository: Send + Sync + 'static {
         caller_id: Uuid,
     ) -> Result<(), DomainError>;
 
+    /// Variant of [`Self::restore_from_trash`] that honours
+    /// [`ConflictPolicy`] when a live file or folder took the name meanwhile:
+    /// `Fail` answers `AlreadyExists`, `Rename` restores under the first free
+    /// ` (2)`, ` (3)`, … name.
+    async fn restore_from_trash_on_conflict(
+        &self,
+        folder_id: &str,
+        original_path: &str,
+        caller_id: Uuid,
+        on_conflict: ConflictPolicy,
+    ) -> Result<(), DomainError> {
+        let _ = on_conflict;
+        self.restore_from_trash(folder_id, original_path, caller_id)
+            .await
+    }
+
     /// Permanently deletes a folder (used by the trash)
     async fn delete_folder_permanently(&self, folder_id: &str) -> Result<(), DomainError>;
 

@@ -2123,6 +2123,97 @@ impl FileWritePort for FileBlobWriteRepository {
         Ok(())
     }
 
+    async fn restore_from_trash_on_conflict(
+        &self,
+        file_id: &str,
+        original_path: &str,
+        caller_id: Uuid,
+        on_conflict: ConflictPolicy,
+    ) -> Result<(), DomainError> {
+        let (name, parent, mime): (String, Option<Uuid>, String) = sqlx::query_as(
+            "SELECT name, COALESCE(original_folder_id, folder_id), mime_type
+               FROM storage.files
+              WHERE id = $1::uuid AND is_trashed",
+        )
+        .bind(file_id)
+        .fetch_optional(self.pool.as_ref())
+        .await
+        .map_err(|e| DomainError::internal_error("FileBlobWrite", format!("restore lookup: {e}")))?
+        .ok_or_else(|| DomainError::not_found("File", file_id))?;
+        let Some(parent) = parent else {
+            return self
+                .restore_from_trash(file_id, original_path, caller_id)
+                .await;
+        };
+
+        match on_conflict {
+            ConflictPolicy::Fail => {
+                // The unique indexes are per table, so a file would come back
+                // next to a folder of the same name.
+                let mut conn = self.pool.acquire().await.map_err(|e| {
+                    DomainError::internal_error("FileBlobWrite", format!("acquire conn: {e}"))
+                })?;
+                if sibling_name_exists_in_other_table(&mut conn, parent, &name, NameKind::File)
+                    .await
+                    .map_err(|e| {
+                        DomainError::internal_error("FileBlobWrite", format!("cross-table: {e}"))
+                    })?
+                {
+                    return Err(DomainError::already_exists(
+                        "File",
+                        "the original location already contains a folder with the same name"
+                            .to_string(),
+                    ));
+                }
+                drop(conn);
+                self.restore_from_trash(file_id, original_path, caller_id)
+                    .await
+            }
+            ConflictPolicy::Rename => {
+                let restored = elect_and_insert_in_tx(
+                    self.pool.as_ref(),
+                    "files.restore_on_conflict",
+                    "File",
+                    parent,
+                    &name,
+                    NameKind::File,
+                    |conn, candidate| {
+                        let file_id = file_id.to_string();
+                        let category = category_order_for(&candidate, &mime);
+                        Box::pin(async move {
+                            let result = sqlx::query(
+                                r#"
+                                UPDATE storage.files
+                                   SET is_trashed = FALSE,
+                                       trashed_at = NULL,
+                                       folder_id = COALESCE(original_folder_id, folder_id),
+                                       original_folder_id = NULL,
+                                       name = $3,
+                                       category_order = $4,
+                                       updated_at = NOW(),
+                                       updated_by = $2
+                                 WHERE id = $1::uuid AND is_trashed
+                                "#,
+                            )
+                            .bind(file_id)
+                            .bind(caller_id)
+                            .bind(candidate)
+                            .bind(category)
+                            .execute(conn)
+                            .await?;
+                            Ok(result.rows_affected())
+                        })
+                    },
+                )
+                .await?;
+                if restored == 0 {
+                    return Err(DomainError::not_found("File", file_id));
+                }
+                Ok(())
+            }
+        }
+    }
+
     async fn delete_file_permanently(&self, file_id: &str) -> Result<(), DomainError> {
         // Read blob_hash before deletion so we can clean up disk after the
         // PG trigger has decremented the ref_count.

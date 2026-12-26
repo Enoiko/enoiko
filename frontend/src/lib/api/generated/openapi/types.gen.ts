@@ -16501,11 +16501,25 @@ export type RestoreFromTrashData = {
          */
         id: string;
     };
-    query?: never;
+    query?: {
+        /**
+         * What to do when the name is taken at the original location: `fail`
+         * (default) or `rename`.
+         */
+        on_conflict?: ConflictPolicy;
+    };
     url: '/api/trash/{id}/restore';
 };
 
 export type RestoreFromTrashErrors = {
+    /**
+     * Invalid on_conflict value
+     */
+    400: ApiErrorBody;
+    /**
+     * The name is taken at the original location
+     */
+    409: ApiErrorBody;
     /**
      * Trash feature not enabled
      */

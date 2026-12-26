@@ -25,6 +25,7 @@ use crate::domain::repositories::folder_repository::FolderRepository;
 use crate::domain::repositories::trash_repository::TrashRepository;
 use crate::domain::services::authorization::ResourceKind;
 use crate::domain::services::authorization::{Permission, Resource, Subject};
+use crate::domain::services::name_conflict::ConflictPolicy;
 use crate::infrastructure::repositories::pg::file_blob_write_repository::FileBlobWriteRepository;
 use crate::infrastructure::repositories::pg::folder_db_repository::FolderDbRepository;
 use crate::infrastructure::repositories::pg::trash_db_repository::TrashDbRepository;
@@ -358,7 +359,12 @@ impl TrashUseCase for TrashService {
     }
 
     #[instrument(skip(self))]
-    async fn restore_item(&self, trash_id: &str, user_id: Uuid) -> Result<()> {
+    async fn restore_item(
+        &self,
+        trash_id: &str,
+        user_id: Uuid,
+        on_conflict: ConflictPolicy,
+    ) -> Result<()> {
         info!("Restoring item {} for user {}", trash_id, user_id);
 
         let trash_uuid = match Uuid::parse_str(trash_id) {
@@ -456,7 +462,12 @@ impl TrashUseCase for TrashService {
                         );
                         match self
                             .file_write_port
-                            .restore_from_trash(&file_id, &original_path, user_id)
+                            .restore_from_trash_on_conflict(
+                                &file_id,
+                                &original_path,
+                                user_id,
+                                on_conflict,
+                            )
                             .await
                         {
                             Ok(_) => {
@@ -543,7 +554,12 @@ impl TrashUseCase for TrashService {
                         );
                         match self
                             .folder_storage_port
-                            .restore_from_trash(&folder_id, &original_path, user_id)
+                            .restore_from_trash_on_conflict(
+                                &folder_id,
+                                &original_path,
+                                user_id,
+                                on_conflict,
+                            )
                             .await
                         {
                             Ok(_) => {
