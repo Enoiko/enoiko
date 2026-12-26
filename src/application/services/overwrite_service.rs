@@ -29,7 +29,7 @@ pub enum Node {
 }
 
 impl Node {
-    fn id(&self) -> &str {
+    pub fn id(&self) -> &str {
         match self {
             Node::File(id) | Node::Folder(id) => id,
         }
@@ -81,6 +81,29 @@ impl OverwriteService {
     ) -> Result<(), DomainError> {
         let this = self.clone();
         run_to_completion(async move {
+            // An old PUT into a mount left a database row there. Such a row must
+            // not replace a file on disk, nor a file on disk the row.
+            if let Some(replaced) = &replaced
+                && is_external_id(source.id()) != is_external_id(replaced.node.id())
+            {
+                return Err(DomainError::operation_not_supported(
+                    "File",
+                    "replacing across the border of an external mount is not supported",
+                ));
+            }
+            // A mount path is no identity: `A.txt` or a symlink can be the source
+            // itself, so nothing may be deleted ahead of the rename.
+            if is_external_id(source.id()) {
+                let parent = match &to {
+                    Destination::SameParent => None,
+                    // A drive's top level is outside every mount.
+                    Destination::Parent(parent) => Some(parent.as_deref().unwrap_or_default()),
+                };
+                return this
+                    .files
+                    .move_mount_entry(source.id(), parent, &name, replaced.is_some(), caller_id)
+                    .await;
+            }
             if replaced.is_some() {
                 this.check_move(&source, &to, caller_id).await?;
             }
@@ -104,11 +127,9 @@ impl OverwriteService {
         let this = self.clone();
         run_to_completion(async move {
             if let Some(replaced) = &replaced {
-                // File contents cannot be copied into a mount; refuse while
-                // the entry there still exists.
-                if is_external_id(replaced.node.id())
-                    && (recursive || matches!(source, Node::File(_)))
-                {
+                // Contents cannot be copied into a mount, and what an empty
+                // folder would replace there has no trash.
+                if is_external_id(replaced.node.id()) {
                     return Err(DomainError::operation_not_supported(
                         "File",
                         "copying onto an external mount is not supported",
@@ -281,16 +302,6 @@ impl OverwriteService {
                 "Source and destination are the same resource",
             ));
         }
-        // ponytail: mounts have no trash to hide an entry in, so only the
-        // up-front checks protect it; needs a provider-side atomic replace.
-        if is_external_id(replaced.node.id()) {
-            match &replaced.node {
-                Node::File(id) => self.files.delete_file_with_perms(id, caller_id).await?,
-                Node::Folder(id) => self.folders.delete_folder_with_perms(id, caller_id).await?,
-            }
-            return op.await;
-        }
-
         let aside = match &replaced.node {
             Node::File(id) => Aside::File(self.files.set_aside_with_perms(id, caller_id).await?),
             Node::Folder(id) => {
