@@ -33,48 +33,53 @@ const MAX_DIR_ENTRIES: usize = 50_000;
 
 /// A mount provider backed by a local filesystem directory.
 pub struct LocalFsMountProvider {
-    /// Canonical absolute path of the mount root; the containment anchor.
+    /// Configured path of the mount root; [`Self::root`] resolves it.
     host_path: PathBuf,
     /// Whether mutations are refused.
     read_only: bool,
 }
 
 impl LocalFsMountProvider {
-    /// Construct from a host directory path. The path must exist and be a
-    /// directory; it is canonicalized once so symlink-containment checks are
-    /// cheap thereafter.
-    pub fn new(path: impl AsRef<Path>, read_only: bool) -> Result<Self, DomainError> {
-        let host_path = std::fs::canonicalize(path.as_ref()).map_err(|e| {
-            DomainError::internal_error(
-                "ExternalMount",
-                format!(
-                    "mount host path {} is not accessible: {e}",
-                    path.as_ref().display()
-                ),
-            )
-        })?;
-        if !host_path.is_dir() {
-            return Err(DomainError::internal_error(
-                "ExternalMount",
-                format!("mount host path {} is not a directory", host_path.display()),
-            ));
-        }
-        Ok(Self {
-            host_path,
+    /// The directory is not checked here but by [`Self::root`] on each use.
+    pub fn new(path: impl AsRef<Path>, read_only: bool) -> Self {
+        Self {
+            host_path: path.as_ref().to_path_buf(),
             read_only,
-        })
+        }
+    }
+
+    /// Canonical mount root, looked up per operation so that a disk that went
+    /// away is a temporary error and works again once it is back.
+    async fn root(&self) -> Result<PathBuf, DomainError> {
+        let gone = |reason: String| {
+            tracing::warn!(
+                target: "oxicloud::external_mounts",
+                "mount host path {} is not available: {reason}",
+                self.host_path.display()
+            );
+            // The host path stays in the log.
+            DomainError::transient_backend("ExternalMount", "the mount is not available")
+        };
+        let root = tokio::fs::canonicalize(&self.host_path)
+            .await
+            .map_err(|e| gone(e.to_string()))?;
+        match tokio::fs::metadata(&root).await {
+            Ok(meta) if meta.is_dir() => Ok(root),
+            Ok(_) => Err(gone("not a directory".into())),
+            Err(e) => Err(gone(e.to_string())),
+        }
     }
 
     /// Lexically join a relative node id onto the host root, rejecting any
     /// traversal, absolute, or otherwise unsafe component. Does NOT touch disk.
-    fn lexical_path(&self, relpath: &str) -> Result<PathBuf, DomainError> {
+    fn lexical_path(root: &Path, relpath: &str) -> Result<PathBuf, DomainError> {
         if relpath.is_empty() {
-            return Ok(self.host_path.clone());
+            return Ok(root.to_path_buf());
         }
         if relpath.starts_with('/') || relpath.contains('\0') || relpath.contains('\\') {
             return Err(DomainError::not_found("ExternalMount", relpath));
         }
-        let mut out = self.host_path.clone();
+        let mut out = root.to_path_buf();
         for segment in relpath.split('/') {
             // Reject empty / "." / ".." and re-use the storage-name validator
             // (no slashes, no null, not "."/"..").
@@ -89,11 +94,15 @@ impl LocalFsMountProvider {
     /// Assert `candidate` (once canonicalized) stays under the host root.
     /// Returns the canonical path to use for the actual op (so we never follow
     /// an escaping symlink).
-    async fn assert_within(&self, candidate: &Path, relpath: &str) -> Result<PathBuf, DomainError> {
+    async fn assert_within(
+        root: &Path,
+        candidate: &Path,
+        relpath: &str,
+    ) -> Result<PathBuf, DomainError> {
         let canonical = tokio::fs::canonicalize(candidate)
             .await
             .map_err(|e| map_io_err(e, relpath))?;
-        if !canonical.starts_with(&self.host_path) {
+        if !canonical.starts_with(root) {
             // Symlink escape or traversal — treat as not found (anti-enumeration).
             return Err(DomainError::not_found("ExternalMount", relpath));
         }
@@ -102,15 +111,17 @@ impl LocalFsMountProvider {
 
     /// Resolve an existing entry to its canonical on-disk path.
     async fn resolve_existing(&self, node: &NodeId) -> Result<PathBuf, DomainError> {
-        let lexical = self.lexical_path(node.as_str())?;
-        self.assert_within(&lexical, node.as_str()).await
+        let root = self.root().await?;
+        let lexical = Self::lexical_path(&root, node.as_str())?;
+        Self::assert_within(&root, &lexical, node.as_str()).await
     }
 
     /// Resolve a parent directory (must exist) to its canonical path, for
     /// create/write ops whose final target does not exist yet.
     async fn resolve_parent(&self, parent: &NodeId) -> Result<PathBuf, DomainError> {
-        let lexical = self.lexical_path(parent.as_str())?;
-        let canonical = self.assert_within(&lexical, parent.as_str()).await?;
+        let root = self.root().await?;
+        let lexical = Self::lexical_path(&root, parent.as_str())?;
+        let canonical = Self::assert_within(&root, &lexical, parent.as_str()).await?;
         if !canonical.is_dir() {
             return Err(DomainError::not_found("ExternalMount", parent.as_str()));
         }
@@ -123,7 +134,7 @@ impl LocalFsMountProvider {
     async fn resolve_mutable(&self, node: &NodeId) -> Result<PathBuf, DomainError> {
         Self::ensure_not_root(node)?;
         let path = self.resolve_existing(node).await?;
-        if path == self.host_path {
+        if path == self.root().await? {
             return Err(DomainError::operation_not_supported(
                 "ExternalMount",
                 "the mount root itself cannot be modified through the provider",
@@ -135,7 +146,7 @@ impl LocalFsMountProvider {
     /// Real path an upload to `target` lands on. A symlink that stays inside
     /// the mount is written through; an escaping or dangling one is refused.
     async fn resolve_write_target(
-        &self,
+        root: &Path,
         target: PathBuf,
         name: &str,
     ) -> Result<PathBuf, DomainError> {
@@ -145,15 +156,17 @@ impl LocalFsMountProvider {
         if !is_link {
             return Ok(target);
         }
-        self.assert_within(&target, name).await.inspect_err(|_| {
-            tracing::info!(
-                target: "audit",
-                event = "external_mount.write_rejected",
-                reason = "symlink_escape",
-                path = %target.display(),
-                "👮🏻‍♂️ Mount upload rejected: the name is a symlink out of the mount",
-            );
-        })
+        Self::assert_within(root, &target, name)
+            .await
+            .inspect_err(|_| {
+                tracing::info!(
+                    target: "audit",
+                    event = "external_mount.write_rejected",
+                    reason = "symlink_escape",
+                    path = %target.display(),
+                    "👮🏻‍♂️ Mount upload rejected: the name is a symlink out of the mount",
+                );
+            })
     }
 
     /// Refuse mutations on read-only mounts.
@@ -256,6 +269,7 @@ impl ExternalMountProvider for LocalFsMountProvider {
     // resolve_path uses the default identity impl (node_id == relpath).
 
     async fn list_dir(&self, node_id: &NodeId) -> Result<Vec<MountEntry>, DomainError> {
+        let root = self.root().await?;
         let dir = self.resolve_existing(node_id).await?;
         let parent_rel = node_id.as_str();
 
@@ -284,7 +298,7 @@ impl ExternalMountProvider for LocalFsMountProvider {
             };
             if meta.file_type().is_symlink() {
                 let child_lex = dir.join(name);
-                if self.assert_within(&child_lex, name).await.is_err() {
+                if Self::assert_within(&root, &child_lex, name).await.is_err() {
                     continue;
                 }
             }
@@ -378,12 +392,11 @@ impl ExternalMountProvider for LocalFsMountProvider {
         self.ensure_writable()?;
         validate_name(name)?;
         let parent_path = self.resolve_parent(parent).await?;
-        let target = self
-            .resolve_write_target(parent_path.join(name), name)
-            .await?;
+        let root = self.root().await?;
+        let target = Self::resolve_write_target(&root, parent_path.join(name), name).await?;
 
         // Outside the cleanup below: a refused open must not delete anything.
-        let (root, path) = (self.host_path.clone(), target.clone());
+        let path = target.clone();
         let file = tokio::task::spawn_blocking(move || {
             let _guard = names_lock();
             open_for_write(&root, &path)
@@ -651,10 +664,11 @@ fn parent_relpath(relpath: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::errors::ErrorKind;
     use tempfile::tempdir;
 
     fn provider(dir: &Path) -> LocalFsMountProvider {
-        LocalFsMountProvider::new(dir, false).expect("provider")
+        LocalFsMountProvider::new(dir, false)
     }
 
     #[tokio::test]
@@ -767,7 +781,7 @@ mod tests {
     #[tokio::test]
     async fn read_only_refuses_mutations() {
         let dir = tempdir().unwrap();
-        let p = LocalFsMountProvider::new(dir.path(), true).unwrap();
+        let p = LocalFsMountProvider::new(dir.path(), true);
         assert!(p.create_dir(&NodeId("".into()), "nope").await.is_err());
         assert!(p.capabilities().read_only);
         // Read paths still work on a read-only mount.
@@ -777,19 +791,43 @@ mod tests {
 
     // ── construction ────────────────────────────────────────────────────────
 
+    /// A gone host directory answered NotFound, so clients saw their files as
+    /// deleted and an upload was stored natively below the mount folder.
     #[tokio::test]
-    async fn new_rejects_missing_path() {
+    async fn a_missing_root_is_temporary_and_a_missing_file_is_not() {
         let dir = tempdir().unwrap();
-        let missing = dir.path().join("does-not-exist");
-        assert!(LocalFsMountProvider::new(&missing, false).is_err());
+        let root = dir.path().join("disk");
+        let (top, file) = (NodeId::default(), NodeId("a.txt".into()));
+        let p = provider(&root);
+        let body = || Box::pin(futures::stream::empty()) as MountByteStream<'static>;
+
+        for err in [
+            p.stat(&top).await.err(),
+            p.stat(&file).await.err(),
+            p.list_dir(&top).await.err(),
+            p.open_read_stream(&file, None).await.err(),
+            p.create_dir(&top, "d").await.err(),
+            p.write_stream(&top, "a.txt", body()).await.err(),
+            p.rename(&file, "b.txt").await.err(),
+            p.move_within(&file, &top, Some("b.txt"), false).await.err(),
+            p.delete(&file).await.err(),
+        ] {
+            assert_eq!(err.unwrap().kind, ErrorKind::TransientBackend);
+        }
+        assert!(!root.exists(), "nothing may be created in its place");
+
+        std::fs::create_dir(&root).unwrap();
+        assert_eq!(p.stat(&file).await.unwrap_err().kind, ErrorKind::NotFound);
+        std::fs::write(root.join("a.txt"), b"x").unwrap();
+        assert_eq!(p.stat(&file).await.unwrap().size, 1);
     }
 
     #[tokio::test]
-    async fn new_rejects_file_as_root() {
+    async fn a_file_as_root_is_refused() {
         let dir = tempdir().unwrap();
         let file = dir.path().join("f");
         std::fs::write(&file, b"x").unwrap();
-        assert!(LocalFsMountProvider::new(&file, false).is_err());
+        assert!(provider(&file).stat(&NodeId::default()).await.is_err());
     }
 
     #[test]
@@ -1481,7 +1519,7 @@ mod tests {
         let dir = tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), b"x").unwrap();
         std::fs::create_dir(dir.path().join("dest")).unwrap();
-        let p = LocalFsMountProvider::new(dir.path(), true).unwrap();
+        let p = LocalFsMountProvider::new(dir.path(), true);
         use futures::stream;
         let body: MountByteStream<'static> =
             Box::pin(stream::once(async { Ok(Bytes::from_static(b"x")) }));
