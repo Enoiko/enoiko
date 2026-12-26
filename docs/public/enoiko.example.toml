@@ -54,9 +54,12 @@ admin_groups = ["admin"]
 [storage]
 storage_path = "/var/lib/enoiko/storage"
 max_upload_size = 10737418240
+storage_entries = ["local_main"]
 
 # Multi-entry storage. The table name is your own label for the entry and is
-# kept verbatim: this is OXICLOUD_STORAGE_local_main_BACKEND.
+# kept verbatim: this is OXICLOUD_STORAGE_local_main_BACKEND. Only the entries
+# in `storage_entries` above are used. If your server already has files, read
+# "Unused storage entries" in docs/config/env.md before you change that list.
 [storage.entries.local_main]
 backend = "local"
 root_dir = "/var/lib/enoiko/blobs"

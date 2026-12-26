@@ -69,7 +69,7 @@ fn cookie_secure() -> bool {
 }
 
 fn resolve_cookie_secure() -> bool {
-    if let Ok(v) = std::env::var("OXICLOUD_COOKIE_SECURE") {
+    if let Ok(v) = crate::common::config::var("OXICLOUD_COOKIE_SECURE") {
         let secure = v == "true" || v == "1";
         if !secure {
             tracing::warn!(
@@ -81,7 +81,7 @@ fn resolve_cookie_secure() -> bool {
         return secure;
     }
     // Auto-detect from base URL, defaulting to insecure for compatibility
-    match std::env::var("OXICLOUD_BASE_URL") {
+    match crate::common::config::var("OXICLOUD_BASE_URL") {
         Ok(url) if url.starts_with("https") => true,
         Ok(url) if url.starts_with("http://") => {
             tracing::info!(

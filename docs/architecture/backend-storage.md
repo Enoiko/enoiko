@@ -176,6 +176,11 @@ construction (content-addressable proof). Emits
 spot which blobs still need re-writing. See
 `encrypted_blob_backend.rs::read_dispatch` last branch.
 
+The same comparison runs first for bytes that do start with `OXCPT`: a
+file uploaded to a raw store can begin with a frame itself, and must not
+be unwrapped. That is one BLAKE3 pass per read of a framed blob, over the
+whole blob for a ranged read too (≤ 1 MiB for CDC chunks).
+
 The rescue is transparent — downloads, thumbnails, consistency
 checks, and rotation all benefit. The first time `backend_rotate`
 sweeps a legacy-plaintext blob, it classifies it as `Legacy`,

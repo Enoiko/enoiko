@@ -35,7 +35,7 @@ fn is_image(content_type: &str) -> bool {
 /// each task is a full-image read + decode + ONNX inference, so more
 /// permits than cores only adds RAM pressure, not throughput.
 fn max_concurrent_index() -> usize {
-    std::env::var("OXICLOUD_FACES_INDEX_CONCURRENCY")
+    crate::common::config::var("OXICLOUD_FACES_INDEX_CONCURRENCY")
         .ok()
         .and_then(|v| v.parse().ok())
         .filter(|&n: &usize| n > 0)

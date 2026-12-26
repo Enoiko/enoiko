@@ -42,17 +42,31 @@ rate_limit_login_max = 10
 | `true` / `false` | `true` / `false` |
 | `["password", "oidc"]` | `password,oidc` — the comma-separated form every list-valued setting already parses |
 
+## Values from files
+
+Every key also has a `_file` form that holds the path of a file with the value, so a secret does not have to be in the config file:
+
+```toml
+[auth]
+jwt_secret_file = "/run/secrets/jwt_secret"
+```
+
+The rules are those of [`<NAME>_FILE`](./env.md#values-from-files-file). Giving both forms stops the start, also when one is in the file and the other in the environment.
+
 ## Multi-entry storage
 
 Storage entries carry an operator-chosen label, which the table name supplies verbatim (case included):
 
 ```toml
+[storage]
+storage_entries = ["local_main"]
+
 [storage.entries.local_main]
 backend = "local"
 root_dir = "/var/lib/enoiko/blobs"
 ```
 
-sets `OXICLOUD_STORAGE_local_main_BACKEND` and `OXICLOUD_STORAGE_local_main_ROOT_DIR`. The keys allowed inside an entry are `backend`, `root_dir`, `encryption_key`, `s3_*` and `azure_*`.
+sets `OXICLOUD_STORAGE_ENTRIES`, `OXICLOUD_STORAGE_local_main_BACKEND` and `OXICLOUD_STORAGE_local_main_ROOT_DIR`. An entry that is not in `storage_entries` is not used, and the server says so when it starts. If the server already has files, read [Unused storage entries](./env.md#unused-storage-entries) before you change the list. The keys allowed inside an entry are `backend`, `root_dir`, `encryption_key`, `s3_*` and `azure_*`, each also with `_file`.
 
 ## Unknown keys stop the boot
 
@@ -62,7 +76,7 @@ The difference that matters in practice: a key that does not name a real setting
 failed to load config /etc/enoiko/enoiko.toml: `auth.jwt_secrets` is not a setting (it would be `OXICLOUD_JWT_SECRETS`)
 ```
 
-An environment variable with the same typo is simply never read — the server boots, quietly using the default, and the mistake surfaces much later as behaviour nobody can explain.
+An environment variable with the same typo only causes a [warning](./env.md#unknown-variables): the server starts and uses the default.
 
 ## Precedence
 
@@ -70,7 +84,7 @@ An environment variable with the same typo is simply never read — the server b
 compiled defaults  <  config file  <  environment
 ```
 
-The file is read before anything reads a setting, and it fills in only what the environment does not already carry. A variable set for the process therefore wins — which is what `-e` on a container, a systemd `Environment=` line or a one-off `OXICLOUD_…=… enoiko` is for. The boot line says how many settings yielded that way:
+The file is read before anything reads a setting, and it fills in only what the environment does not already carry. A variable set for the process therefore wins — which is what `-e` on a container, a systemd `Environment=` line or a one-off `OXICLOUD_…=… enoiko` is for. The one exception is a setting given as a value in one place and as a `_file` in the other: that stops the start. The boot line says how many settings yielded that way:
 
 ```
 loaded 34 settings from /etc/enoiko/enoiko.toml (2 overridden by the environment)

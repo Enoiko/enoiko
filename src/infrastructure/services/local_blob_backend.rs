@@ -294,7 +294,7 @@ impl LocalBlobBackend {
         // Read-ahead depth: env override, else the benchmark-backed default.
         // Clamped to ≥1 so a bogus `0` can't stall reads (buffered(0) would
         // make no progress; `stream_chunks` also guards with `.max(1)`).
-        let read_prefetch = std::env::var("OXICLOUD_LOCAL_READ_PREFETCH")
+        let read_prefetch = crate::common::config::var("OXICLOUD_LOCAL_READ_PREFETCH")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .map(|n| n.max(1))

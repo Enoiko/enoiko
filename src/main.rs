@@ -357,10 +357,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // Before anything reads a setting. Subcommands skip this: they need only a
+    // few settings, and reading a bad one stops them as well.
+    if let Err(e) = common::config::check_value_files() {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
+
     // Tracing first: `AppConfig::from_env()` warns about several
     // misconfigurations, and those lines are only emitted once a
     // subscriber is installed.
     init_tracing();
+    common::config::warn_unrecognised();
 
     // The config is loaded here, before the runtime exists, because the
     // runtime is sized from it.

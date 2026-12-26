@@ -67,10 +67,10 @@ impl AdminSettingsService {
 
     /// Detect which OIDC fields are overridden by environment variables
     fn get_env_overrides(&self) -> Vec<String> {
-        // env_or_file_is_set so a *_FILE Docker secret counts as env-locked too (#556)
+        // is_set so a *_FILE Docker secret counts as env-locked too (#556)
         OIDC_ENV_FIELDS
             .iter()
-            .filter(|(env_key, _)| crate::common::config::env_or_file_is_set(env_key))
+            .filter(|(env_key, _)| crate::common::config::is_set(env_key))
             .map(|(_, field_name)| field_name.to_string())
             .collect()
     }
@@ -78,47 +78,47 @@ impl AdminSettingsService {
     /// Apply environment variable overrides on top of a config
     fn apply_env_overrides(&self, config: &mut OidcConfig) {
         let e = &self.env_oidc_config;
-        if std::env::var("OXICLOUD_OIDC_ENABLED").is_ok() {
+        if crate::common::config::var("OXICLOUD_OIDC_ENABLED").is_ok() {
             config.enabled = e.enabled;
         }
-        if std::env::var("OXICLOUD_OIDC_ISSUER_URL").is_ok() {
+        if crate::common::config::var("OXICLOUD_OIDC_ISSUER_URL").is_ok() {
             config.issuer_url = e.issuer_url.clone();
         }
-        if std::env::var("OXICLOUD_OIDC_CLIENT_ID").is_ok() {
+        if crate::common::config::var("OXICLOUD_OIDC_CLIENT_ID").is_ok() {
             config.client_id = e.client_id.clone();
         }
         // #556: `_FILE` pins the secret too, else the DB value silently wins.
-        if crate::common::config::env_or_file_is_set("OXICLOUD_OIDC_CLIENT_SECRET") {
+        if crate::common::config::is_set("OXICLOUD_OIDC_CLIENT_SECRET") {
             config.client_secret = e.client_secret.clone();
         }
-        if std::env::var("OXICLOUD_OIDC_SCOPES").is_ok() {
+        if crate::common::config::var("OXICLOUD_OIDC_SCOPES").is_ok() {
             config.scopes = e.scopes.clone();
         }
-        if std::env::var("OXICLOUD_OIDC_REDIRECT_URI").is_ok() {
+        if crate::common::config::var("OXICLOUD_OIDC_REDIRECT_URI").is_ok() {
             config.redirect_uri = e.redirect_uri.clone();
         }
-        if std::env::var("OXICLOUD_OIDC_FRONTEND_URL").is_ok() {
+        if crate::common::config::var("OXICLOUD_OIDC_FRONTEND_URL").is_ok() {
             config.frontend_url = e.frontend_url.clone();
         }
-        if std::env::var("OXICLOUD_OIDC_AUTO_PROVISION").is_ok() {
+        if crate::common::config::var("OXICLOUD_OIDC_AUTO_PROVISION").is_ok() {
             config.auto_provision = e.auto_provision;
         }
-        if std::env::var("OXICLOUD_OIDC_AUTO_LINK_EMAIL_MATCH").is_ok() {
+        if crate::common::config::var("OXICLOUD_OIDC_AUTO_LINK_EMAIL_MATCH").is_ok() {
             config.auto_link_email_match = e.auto_link_email_match;
         }
-        if std::env::var("OXICLOUD_OIDC_ADMIN_GROUPS").is_ok() {
+        if crate::common::config::var("OXICLOUD_OIDC_ADMIN_GROUPS").is_ok() {
             config.admin_groups = e.admin_groups.clone();
         }
-        if std::env::var("OXICLOUD_OIDC_GROUPS_CLAIM").is_ok() {
+        if crate::common::config::var("OXICLOUD_OIDC_GROUPS_CLAIM").is_ok() {
             config.groups_claim = e.groups_claim.clone();
         }
-        if std::env::var("OXICLOUD_OIDC_ALLOWED_GROUPS").is_ok() {
+        if crate::common::config::var("OXICLOUD_OIDC_ALLOWED_GROUPS").is_ok() {
             config.allowed_groups = e.allowed_groups.clone();
         }
-        if std::env::var("OXICLOUD_OIDC_DISABLE_PASSWORD_LOGIN").is_ok() {
+        if crate::common::config::var("OXICLOUD_OIDC_DISABLE_PASSWORD_LOGIN").is_ok() {
             config.disable_password_login = e.disable_password_login;
         }
-        if std::env::var("OXICLOUD_OIDC_PROVIDER_NAME").is_ok() {
+        if crate::common::config::var("OXICLOUD_OIDC_PROVIDER_NAME").is_ok() {
             config.provider_name = e.provider_name.clone();
         }
     }
@@ -526,7 +526,7 @@ impl AdminSettingsService {
     /// Priority: env var `OXICLOUD_DISABLE_REGISTRATION` > DB setting > default (true).
     pub async fn get_registration_enabled(&self) -> bool {
         // Env var override takes priority
-        if let Ok(val) = std::env::var("OXICLOUD_DISABLE_REGISTRATION") {
+        if let Ok(val) = crate::common::config::var("OXICLOUD_DISABLE_REGISTRATION") {
             return !matches!(val.to_lowercase().as_str(), "true" | "1" | "yes");
         }
         // Check DB setting
@@ -637,6 +637,27 @@ mod tests {
         unsafe { std::env::remove_var("OXICLOUD_OIDC_CLIENT_SECRET_FILE") };
         assert_eq!(cfg.client_secret, "from-file");
         assert!(overrides.contains(&"client_secret".to_string()));
+    }
+
+    /// The same for a field that is no secret: only those had the file form.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_field_given_as_a_file_counts_as_env_override() {
+        let _g = crate::common::config::ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("scopes");
+        std::fs::write(&file, "openid groups\n").unwrap();
+        // SAFETY: ENV_TEST_LOCK serialises every test touching these keys.
+        unsafe { std::env::set_var("OXICLOUD_OIDC_SCOPES_FILE", &file) };
+        let mut svc = service();
+        svc.env_oidc_config = OidcConfig::from_env();
+        let mut cfg = OidcConfig::default();
+        svc.apply_env_overrides(&mut cfg);
+        let overrides = svc.get_env_overrides();
+        unsafe { std::env::remove_var("OXICLOUD_OIDC_SCOPES_FILE") };
+        assert_eq!(cfg.scopes, "openid groups");
+        assert!(overrides.contains(&"scopes".to_string()));
     }
 
     #[tokio::test(flavor = "current_thread")]

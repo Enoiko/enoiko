@@ -382,7 +382,7 @@ Honest list, because each is a decision someone will otherwise rediscover:
   unpredictability.
 - **A paused holder nobody resumes.** `notify_run_error` fires once when a
   run pauses; nothing fires on day three. Planned: `job_run_stalled` after
-  4h (`OXICLOUD_JOBS_PAUSED_ALERT_AFTER`), severity escalating with the
+  4h (configurable), severity escalating with the
   lock held, naming the only two exits — resume or cancel — since a lock
   has no timeout by design. The watchdog itself declares `NO_LOCK`, or it
   can be blocked by the condition it reports.

@@ -44,7 +44,7 @@ pub const SECTIONS: &[&str] = &[
 /// Every setting a config file may carry, as `(section, variable)`.
 ///
 /// Kept honest by `known_table_covers_every_env_var`, which scans the source
-/// for `env::var("OXICLOUD_…")` reads and fails on anything missing here.
+/// for `config::var("OXICLOUD_…")` reads and fails on anything missing here.
 pub const KNOWN: &[(&str, &str)] = &[
     // ── [server] ─────────────────────────────────────────────────────────
     ("server", "OXICLOUD_BASE_PATH"),
@@ -200,6 +200,9 @@ pub const KNOWN: &[(&str, &str)] = &[
     ("storage", "OXICLOUD_STORAGE_RETRY_INITIAL_BACKOFF_MS"),
     ("storage", "OXICLOUD_STORAGE_RETRY_MAX_BACKOFF_MS"),
     ("storage", "OXICLOUD_STORAGE_RETRY_MAX_RETRIES"),
+    ("storage", "OXICLOUD_STORAGE_TIMEOUT_METADATA_MS"),
+    ("storage", "OXICLOUD_STORAGE_TIMEOUT_OPEN_MS"),
+    ("storage", "OXICLOUD_STORAGE_TIMEOUT_WRITE_MS"),
     ("storage", "OXICLOUD_STORAGE_USAGE_RECONCILE_SECS"),
     ("storage", "OXICLOUD_SYNC_LOG_MAX_ROWS_PER_COLLECTION"),
     ("storage", "OXICLOUD_SYNC_LOG_RETENTION_DAYS"),
@@ -266,6 +269,7 @@ pub const KNOWN: &[(&str, &str)] = &[
     ("features", "OXICLOUD_PLUGIN_MAX_MEMORY_PAGES"),
     ("features", "OXICLOUD_PLUGIN_TIMEOUT_MS"),
     ("features", "OXICLOUD_SEARCH_CACHE_MAX_BYTES"),
+    ("features", "OXICLOUD_THUMBNAIL_DECODE_CONCURRENCY"),
     ("features", "OXICLOUD_VIDEO_THUMBNAIL_CONCURRENCY"),
     ("features", "OXICLOUD_VIDEO_THUMBNAIL_MAX_MB"),
     ("features", "OXICLOUD_VIDEO_THUMBNAIL_TIMEOUT_SECS"),
@@ -306,6 +310,94 @@ pub const ENTRY_KEYS: &[&str] = &[
     "S3_SECRET_KEY",
 ];
 
+/// Whether `name` is a setting: one of [`KNOWN`], or a key of a storage entry.
+pub fn is_setting(name: &str) -> bool {
+    is_known(name) || split_entry(name).is_some()
+}
+
+fn is_known(name: &str) -> bool {
+    KNOWN.iter().any(|(_, var)| *var == name)
+}
+
+/// `OXICLOUD_STORAGE_<entry>_<KEY>` as `(entry, KEY)`. No key ends with
+/// another one, so the entry may contain underscores.
+fn split_entry(name: &str) -> Option<(&str, &str)> {
+    let rest = name.strip_prefix("OXICLOUD_STORAGE_")?;
+    ENTRY_KEYS.iter().find_map(|key| {
+        let entry = rest.strip_suffix(key)?.strip_suffix('_')?;
+        (!entry.is_empty()).then_some((entry, *key))
+    })
+}
+
+/// Names with our prefix that are not settings but may be in the environment.
+/// `OXICLOUD_CONFIG` names the config file. `build.rs` sets the other two, and
+/// `cargo run` passes them on. A list, not a pattern, so that every addition
+/// is a visible decision.
+const NOT_SETTINGS: &[&str] = &["OXICLOUD_CONFIG", "OXICLOUD_TAG", "OXICLOUD_VERSION"];
+
+/// The `OXICLOUD_*` names among `names` that nothing reads, sorted, each with
+/// the setting it was probably meant to be (#136). `entries` are the declared
+/// storage entries: the variables of any other entry are not read.
+pub fn unrecognised(
+    names: impl Iterator<Item = String>,
+    entries: &[&str],
+) -> Vec<(String, Option<String>)> {
+    let is_read = |name: &str| {
+        is_known(name) || split_entry(name).is_some_and(|(entry, _)| entries.contains(&entry))
+    };
+    let mut unknown: Vec<_> = names
+        .filter(|name| name.starts_with("OXICLOUD_"))
+        .filter(|name| !NOT_SETTINGS.contains(&name.as_str()) && !is_read(setting_of(name)))
+        .map(|name| {
+            let closest = match split_entry(setting_of(&name)) {
+                Some((label, key)) => closest_entry(label, entries)
+                    .map(|entry| format!("OXICLOUD_STORAGE_{entry}_{key}{}", file_suffix(&name))),
+                None => closest_setting(&name),
+            };
+            (name, closest)
+        })
+        .collect();
+    unknown.sort();
+    unknown
+}
+
+/// The declared setting at most two typos away from `name`, in the same form.
+fn closest_setting(name: &str) -> Option<String> {
+    let base = setting_of(name);
+    let (distance, var) = KNOWN
+        .iter()
+        .map(|(_, var)| (edit_distance(base, var), *var))
+        .min()?;
+    (distance <= 2).then(|| format!("{var}{}", file_suffix(name)))
+}
+
+/// The declared entry whose label is closest. The case does not count, and a
+/// short label must be closer: `s4` is no typo of `s3`.
+fn closest_entry<'a>(label: &str, entries: &[&'a str]) -> Option<&'a str> {
+    let label = label.to_lowercase();
+    let (distance, entry) = entries
+        .iter()
+        .map(|entry| (edit_distance(&label, entry), *entry))
+        .min()?;
+    (distance <= 2 && distance * 3 <= label.len()).then_some(entry)
+}
+
+/// Levenshtein distance.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut diagonal = i;
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let replace = diagonal + usize::from(x != *y);
+            diagonal = row[j + 1];
+            row[j + 1] = replace.min(diagonal + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()]
+}
+
 /// What went wrong while reading a config file.
 #[derive(Debug)]
 pub enum ConfigFileError {
@@ -338,6 +430,16 @@ fn env_name(path: &[String]) -> String {
         name.push_str(&segment.to_uppercase());
     }
     name
+}
+
+/// `X_FILE` is another way to give `X`, not a setting of its own.
+pub fn setting_of(name: &str) -> &str {
+    name.strip_suffix("_FILE").unwrap_or(name)
+}
+
+/// `_FILE` if `name` is in that form, else nothing.
+fn file_suffix(name: &str) -> &str {
+    &name[setting_of(name).len()..]
 }
 
 /// Render a scalar the way the environment would carry it. Arrays join with
@@ -399,7 +501,7 @@ fn walk(
                     )));
                 }
                 let suffix = path[3].to_uppercase();
-                if !ENTRY_KEYS.contains(&suffix.as_str()) {
+                if !ENTRY_KEYS.contains(&setting_of(&suffix)) {
                     return Err(ConfigFileError::Schema(format!(
                         "`{dotted}` is not a storage-entry setting — expected one of {}",
                         ENTRY_KEYS.join(", ").to_lowercase()
@@ -415,7 +517,7 @@ fn walk(
             }
             let name = env_name(path);
             let section = &path[0];
-            match KNOWN.iter().find(|(_, var)| *var == name) {
+            match KNOWN.iter().find(|(_, var)| *var == setting_of(&name)) {
                 Some((owner, _)) if owner == section => {
                     out.insert(name, render(value, &dotted)?);
                 }
@@ -615,6 +717,161 @@ mod tests {
         }
     }
 
+    /// `X_FILE` is how an operator gives `X` as a file. A setting with such a
+    /// name could not be told apart from that.
+    #[test]
+    fn no_setting_ends_in_file() {
+        for name in KNOWN.iter().map(|(_, var)| var).chain(ENTRY_KEYS) {
+            assert!(!name.ends_with("_FILE"), "{name} uses the reserved suffix");
+        }
+    }
+
+    #[test]
+    fn every_key_has_a_file_form() {
+        let vars = flatten(
+            "[auth]\njwt_secret_file = \"/run/jwt\"\n\
+             [storage.entries.prod]\ns3_secret_key_file = \"/run/s3\"\n",
+        )
+        .expect("both are settings");
+        assert_eq!(vars["OXICLOUD_JWT_SECRET_FILE"], "/run/jwt");
+        assert_eq!(vars["OXICLOUD_STORAGE_prod_S3_SECRET_KEY_FILE"], "/run/s3");
+        for bad in [
+            "[auth]\nfoo_file = \"x\"\n",
+            "[server]\njwt_secret_file = \"x\"\n",
+            "[storage.entries.prod]\nfoo_file = \"x\"\n",
+        ] {
+            assert!(flatten(bad).is_err(), "{bad}");
+        }
+    }
+
+    fn unknown(names: &[&str]) -> Vec<(String, Option<String>)> {
+        unrecognised(names.iter().map(|name| name.to_string()), &[])
+    }
+
+    #[test]
+    fn a_typo_is_reported_with_the_setting_it_resembles() {
+        let hint = |name: &str, closest: Option<&str>| {
+            assert_eq!(
+                unknown(&[name]),
+                [(name.to_string(), closest.map(str::to_string))]
+            );
+        };
+        hint("OXICLOUD_SERVER_PROT", Some("OXICLOUD_SERVER_PORT"));
+        hint("OXICLOUD_BASEURL", Some("OXICLOUD_BASE_URL"));
+        hint("OXICLOUD_JWT_SECRT_FILE", Some("OXICLOUD_JWT_SECRET_FILE"));
+        hint("OXICLOUD_NON_EXISTING_VARIABLE", None);
+        hint("OXICLOUD_NON_EXISTING_VARIABLE_FILE", None);
+        // Not the entry form: no entry name between the prefix and the key.
+        hint("OXICLOUD_STORAGE_S3_BUCKET", None);
+        hint("OXICLOUD_STORAGE_prod_S3_BUKET", None);
+    }
+
+    #[test]
+    fn what_the_server_knows_is_not_reported() {
+        let mut names: Vec<String> = KNOWN.iter().map(|(_, var)| var.to_string()).collect();
+        names.extend(
+            ENTRY_KEYS
+                .iter()
+                .map(|key| format!("OXICLOUD_STORAGE_s3_prod_{key}")),
+        );
+        names.extend(names.clone().iter().map(|name| format!("{name}_FILE")));
+        names.extend(NOT_SETTINGS.iter().map(|name| name.to_string()));
+        names.extend(["PATH", "DATABASE_URL", "ENOIKO_X", "MY_OXICLOUD_X"].map(String::from));
+        assert_eq!(unrecognised(names.into_iter(), &["s3_prod"]), []);
+    }
+
+    /// A wrong label is worse than a wrong name: the entry works without the
+    /// variable, for ENCRYPTION_KEY that means unencrypted.
+    #[test]
+    fn a_variable_of_an_undeclared_entry_is_reported() {
+        let check = |entries: &[&str], name: &str, expected: Option<Option<&str>>| {
+            let found = unrecognised([name.to_string()].into_iter(), entries);
+            let expected: Vec<_> = expected
+                .map(|closest| (name.to_string(), closest.map(str::to_string)))
+                .into_iter()
+                .collect();
+            assert_eq!(found, expected, "{entries:?}");
+        };
+        let entries = &["s3", "s3_prod", "cold-1"];
+        for read in [
+            "OXICLOUD_STORAGE_s3_ENCRYPTION_KEY",
+            "OXICLOUD_STORAGE_s3_S3_BUCKET",
+            "OXICLOUD_STORAGE_s3_prod_ENCRYPTION_KEY",
+            "OXICLOUD_STORAGE_s3_prod_ENCRYPTION_KEY_FILE",
+            "OXICLOUD_STORAGE_cold-1_BACKEND",
+            // Flat settings, no entry.
+            "OXICLOUD_STORAGE_ENCRYPTION_KEY",
+            "OXICLOUD_STORAGE_ENCRYPTION_KEY_FILE",
+            "OXICLOUD_STORAGE_BACKEND",
+        ] {
+            check(entries, read, None);
+        }
+        for (name, closest) in [
+            (
+                "OXICLOUD_STORAGE_s3prod_ENCRYPTION_KEY",
+                Some("OXICLOUD_STORAGE_s3_prod_ENCRYPTION_KEY"),
+            ),
+            (
+                "OXICLOUD_STORAGE_s3prod_ENCRYPTION_KEY_FILE",
+                Some("OXICLOUD_STORAGE_s3_prod_ENCRYPTION_KEY_FILE"),
+            ),
+            (
+                "OXICLOUD_STORAGE_S3_PROD_S3_BUCKET",
+                Some("OXICLOUD_STORAGE_s3_prod_S3_BUCKET"),
+            ),
+            // Part of a declared label, and longer than one.
+            ("OXICLOUD_STORAGE_prod_BACKEND", None),
+            ("OXICLOUD_STORAGE_s3_prod_old_BACKEND", None),
+            ("OXICLOUD_STORAGE_s4_BACKEND", None),
+            // Not the flat OXICLOUD_STORAGE_BACKEND: with a list it is refused.
+            ("OXICLOUD_STORAGE_x_BACKEND", None),
+        ] {
+            check(entries, name, Some(closest));
+        }
+        // No list: nothing reads an entry.
+        check(&[], "OXICLOUD_STORAGE_s3_prod_BACKEND", Some(None));
+    }
+
+    /// Every name in the files we ship or start the server with, also in
+    /// comments. A name that ends in `_` is a group, as in `OXICLOUD_SMTP_*`.
+    #[test]
+    fn shipped_files_name_only_settings() {
+        // env.md: a renamed setting, and the examples for unknown variables.
+        const NAMED_AS_UNKNOWN: &[&str] = &[
+            "OXICLOUD_RT_WS_KEEPALIVE_SECONDS",
+            "OXICLOUD_SERVER_PROT",
+            "OXICLOUD_PORT",
+        ];
+        for (file, at_least) in [
+            ("example.env", 190),
+            ("docs/config/env.md", 160),
+            ("charts/enoiko/templates/configmap.yaml", 5),
+            ("charts/enoiko/values.yaml", 3),
+            ("tools/nix/module.nix", 20),
+            ("tests/common/server.env", 40),
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+            let text = std::fs::read_to_string(&path).expect("file is shipped");
+            let names: std::collections::BTreeSet<String> = text
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|word| word.starts_with("OXICLOUD_") && !word.ends_with('_'))
+                .filter(|word| !NAMED_AS_UNKNOWN.contains(word))
+                .map(str::to_string)
+                .collect();
+            assert!(names.len() >= at_least, "{file}: only {}", names.len());
+            let entries = [
+                "local_main",
+                "s3_prod",
+                "s3_stub",
+                "s3_blackhole",
+                "azurite",
+                "current",
+                "new_disk",
+            ];
+            assert_eq!(unrecognised(names.into_iter(), &entries), [], "{file}");
+        }
+    }
+
     /// The shipped example is the first thing an operator copies, so it must
     /// satisfy the same schema the server enforces.
     ///
@@ -631,21 +888,32 @@ mod tests {
         let vars = flatten(&document).expect("example config parses against the schema");
         assert_eq!(vars["OXICLOUD_SERVER_PORT"], "8086");
         assert_eq!(vars["OXICLOUD_STORAGE_local_main_BACKEND"], "local");
+        // The entry was once shipped without the list, and had no effect.
+        let entries = [vars.get("OXICLOUD_STORAGE_ENTRIES").map_or("", |v| v)];
+        assert_eq!(unrecognised(vars.keys().cloned(), &entries), []);
     }
 
     /// The table is only useful while it covers what the code reads. Scan the
-    /// tree for `env::var("OXICLOUD_…")` and fail on anything unlisted — a new
-    /// knob must be reachable from a config file, not just from the shell.
+    /// tree for `var("OXICLOUD_…")` and fail on anything unlisted — a new knob
+    /// must be reachable from a config file, not just from the shell. A direct
+    /// `env::var` fails too: it ignores the `_FILE` form of the setting.
     #[test]
     fn known_table_covers_every_env_var() {
-        fn scan(dir: &Path, found: &mut Vec<String>) {
+        fn scan(dir: &Path, found: &mut Vec<String>, direct: &mut Vec<String>) {
             for entry in std::fs::read_dir(dir).expect("readable source dir") {
                 let path = entry.expect("readable entry").path();
                 if path.is_dir() {
-                    scan(&path, found);
+                    scan(&path, found, direct);
                 } else if path.extension().is_some_and(|e| e == "rs") {
                     let body = std::fs::read_to_string(&path).expect("readable source file");
-                    for (idx, _) in body.match_indices("env::var") {
+                    for (idx, _) in body
+                        .match_indices("var(")
+                        .chain(body.match_indices("var_os("))
+                    {
+                        // `set_var(` and `remove_var(` are not reads.
+                        if body[..idx].ends_with('_') {
+                            continue;
+                        }
                         let rest = &body[idx..];
                         let Some(open) = rest.find('"') else { continue };
                         let Some(close) = rest[open + 1..].find('"') else {
@@ -655,7 +923,16 @@ mod tests {
                         let plain = name
                             .chars()
                             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-                        if name.starts_with("OXICLOUD_") && plain && !rest[..open].contains(';') {
+                        if !name.starts_with("OXICLOUD_") || rest[..open].contains(';') {
+                            continue;
+                        }
+                        if body[..idx].ends_with("env::")
+                            && !NOT_SETTINGS.contains(&name)
+                            && !name.contains('…')
+                        {
+                            direct.push(format!("{name} in {}", path.display()));
+                        }
+                        if plain {
                             found.push(name.to_string());
                         }
                     }
@@ -663,21 +940,19 @@ mod tests {
             }
         }
 
-        // `OXICLOUD_CONFIG` names the file itself — it cannot be set from
-        // inside it, so it is deliberately absent from the table.
-        const META: &[&str] = &["OXICLOUD_CONFIG"];
-
-        let mut found = Vec::new();
+        let (mut found, mut direct) = (Vec::new(), Vec::new());
         scan(
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
             &mut found,
+            &mut direct,
         );
+        assert!(direct.is_empty(), "read these with config::var: {direct:?}");
         found.sort();
         found.dedup();
         assert!(found.len() > 100, "the scan found suspiciously little");
         let missing: Vec<_> = found
             .iter()
-            .filter(|name| !META.contains(&name.as_str()))
+            .filter(|name| !NOT_SETTINGS.contains(&name.as_str()))
             .filter(|name| !KNOWN.iter().any(|(_, var)| var == name))
             .collect();
         assert!(

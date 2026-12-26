@@ -741,7 +741,7 @@ front-design:
 # Four runners — each isolated, brings up its own sidecars + server config:
 #   * tests/api/run.sh              — REST API surface, default server.env
 #   * tests/webdav/run.sh           — native WebDAV + NextCloud DAV, default server.env
-#   * tests/webdav-drive-root/run.sh — WebDAV `OXICLOUD_WEBDAV_DRIVE_PATH=""`
+#   * tests/webdav-drive-root/run.sh — WebDAV `OXICLOUD_WEBDAV_DRIVE_LISTING_PREFIX=""`
 #                                     variant (drive listing served at
 #                                     `/webdav/` instead of `/webdav/@drive/`).
 #                                     Server launched with
