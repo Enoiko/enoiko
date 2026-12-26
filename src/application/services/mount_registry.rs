@@ -256,7 +256,7 @@ mod tests {
     #[tokio::test]
     async fn reload_skips_mount_whose_provider_fails_to_build() {
         let mount_id = Uuid::new_v4();
-        // Point at a path that doesn't exist → LocalFsMountProvider::new errors.
+        // Point at a path that doesn't exist → the factory errors.
         let repo = FakeRepo {
             records: vec![ExternalMountRecord {
                 mount_folder_id: mount_id,

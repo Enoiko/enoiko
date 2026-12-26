@@ -207,6 +207,45 @@ impl FileManagementService {
         }
     }
 
+    /// Move or rename a file or folder of a mount in one provider step.
+    /// `parent_id` is `None` for the same parent.
+    pub(crate) async fn move_mount_entry(
+        &self,
+        id: &str,
+        parent_id: Option<&str>,
+        name: &str,
+        overwrite: bool,
+        caller_id: Uuid,
+    ) -> Result<(), DomainError> {
+        let ResolvedId::MountChild { cfg, node_id } = self.classify(id) else {
+            return Err(DomainError::not_found("File", id));
+        };
+        self.require_mount_perm(&cfg, Permission::Update, caller_id)
+            .await?;
+        self.require_mount_perm(&cfg, Permission::Create, caller_id)
+            .await?;
+        let same_parent = mount_parent_id(&cfg, node_id.as_str());
+        let dest = self.mount_dest_node(&cfg, Some(parent_id.unwrap_or(&same_parent)))?;
+        let provider = &cfg.provider;
+        let (stat, action) = match provider
+            .move_within(&node_id, &dest, Some(name), false)
+            .await
+        {
+            // Only replacing another file needs Delete, a change of case does not.
+            Err(e) if overwrite && e.kind == crate::domain::errors::ErrorKind::AlreadyExists => {
+                self.require_mount_perm(&cfg, Permission::Delete, caller_id)
+                    .await?;
+                let stat = provider
+                    .move_within(&node_id, &dest, Some(name), true)
+                    .await?;
+                (stat, "move_replacing")
+            }
+            moved => (moved?, "move"),
+        };
+        audit_mount_write(action, &cfg, caller_id, stat.node_id.as_str());
+        Ok(())
+    }
+
     /// Registers the read/write access hook (Recent list recorder).
     pub fn with_resource_access_hook(mut self, hook: Arc<dyn ResourceAccessHook>) -> Self {
         self.resource_access_hook = Some(hook);
@@ -422,6 +461,13 @@ impl FileManagementService {
         target_folder_id: Option<&str>,
         caller_id: Uuid,
     ) -> Result<(), DomainError> {
+        // Would become a database row that hides the file on disk.
+        if !matches!(self.classify(file_id), ResolvedId::Regular)
+            || target_folder_id.is_some_and(|t| !matches!(self.classify(t), ResolvedId::Regular))
+        {
+            return Err(cross_boundary_move_err());
+        }
+
         // Copy = Read on the source file + Create on the target folder.
         self.require_file_perm(file_id, Permission::Read, caller_id)
             .await?;
@@ -645,7 +691,10 @@ impl FileManagementUseCase for FileManagementService {
             .await?;
         if let ResolvedId::MountChild { cfg, node_id } = self.classify(file_id) {
             let dest = self.mount_dest_node(&cfg, folder_id.as_deref())?;
-            let stat = cfg.provider.move_within(&node_id, &dest).await?;
+            let stat = cfg
+                .provider
+                .move_within(&node_id, &dest, None, false)
+                .await?;
             audit_mount_write("move", &cfg, caller_id, stat.node_id.as_str());
             let parent = mount_parent_id(&cfg, stat.node_id.as_str());
             return Ok(mount_file_dto(&cfg, &parent, &stat));

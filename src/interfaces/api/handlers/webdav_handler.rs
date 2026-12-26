@@ -33,13 +33,18 @@ use crate::application::ports::storage_ports::StorageUsagePort;
 use crate::application::services::file_retrieval_service::FileRetrievalService;
 use crate::application::services::file_upload_service::FileUploadService;
 use crate::application::services::folder_service::FolderService;
-use crate::application::services::overwrite_service::{Destination, Replaced};
+use crate::application::services::overwrite_service::{Destination, Node, Replaced};
 use crate::common::di::AppState;
+use crate::domain::errors::{DomainError, found};
 use crate::domain::repositories::drive_repository::DriveRepository;
 use crate::domain::services::authorization::{Permission, Resource, Subject};
+use crate::domain::services::external_mount_id::is_external_id;
 use crate::domain::services::path_service::normalize_storage_name;
 use crate::infrastructure::services::path_resolver_service::ResolvedResource;
 use crate::infrastructure::services::webdav_dead_property_store::{DeadPropertyStore, ResourceRef};
+use crate::interfaces::api::handlers::dav_paths::{
+    find_create_target, find_resource, hidden_parent,
+};
 use crate::interfaces::api::handlers::sync_collection;
 use crate::interfaces::errors::AppError;
 use crate::interfaces::middleware::auth::AuthUser;
@@ -625,7 +630,7 @@ async fn handle_propfind(
     // `MountRouter::*_authz_resource`; the streaming children of a Folder
     // branch are separately per-item authorised inside
     // `build_streaming_propfind_response` via `_with_perms` service methods.
-    let Some(resolved) = resolve_or_legacy(&state, &path, drive_id).await else {
+    let Some(resolved) = find_resource(&state, &path, drive_id).await? else {
         return Err(AppError::not_found(format!("Resource not found: {}", path)));
     };
     match resolved {
@@ -638,6 +643,9 @@ async fn handle_propfind(
                 .authorization
                 .require(Subject::User(user.id), Permission::Read, resource)
                 .await?;
+            if depth_owned != "0" {
+                state.mount_router.check_reachable(&folder.id).await?;
+            }
             let folder_id = folder.id.clone();
             let quota = if propfind_request.wants_quota() {
                 state.resolve_webdav_quota(user.id, drive_id).await
@@ -914,14 +922,14 @@ async fn handle_report(
     let folder_id: Option<String> = if path.is_empty() {
         None
     } else if let Some(resolver) = &state.path_resolver {
-        match resolver.resolve_path_in_drive(&path, drive_id).await {
-            Ok(ResolvedResource::Folder(f)) => Some(f.id),
-            Ok(ResolvedResource::File(_)) => {
+        match found(resolver.resolve_path_in_drive(&path, drive_id).await)? {
+            Some(ResolvedResource::Folder(f)) => Some(f.id),
+            Some(ResolvedResource::File(_)) => {
                 return Err(AppError::conflict(
                     "sync-collection REPORT target must be a collection",
                 ));
             }
-            Err(_) => {
+            None => {
                 return Err(AppError::not_found(format!("Resource not found: {}", path)));
             }
         }
@@ -930,8 +938,7 @@ async fn handle_report(
             .applications
             .folder_service
             .get_folder_by_path(&path, drive_id)
-            .await
-            .map_err(|_| AppError::not_found(format!("Resource not found: {}", path)))?;
+            .await?;
         Some(f.id)
     };
 
@@ -1097,7 +1104,7 @@ async fn handle_proppatch(
         // PROPPATCH itself below so we don't fabricate a target.
         (None, true)
     } else {
-        match resolve_or_legacy(&state, &path, drive_id).await {
+        match find_resource(&state, &path, drive_id).await? {
             Some(ResolvedResource::Folder(folder)) => {
                 let id = Uuid::parse_str(&folder.id).map_err(|e| {
                     AppError::internal_error(format!("Folder id is not a UUID: {e}"))
@@ -1232,7 +1239,7 @@ async fn handle_get(
     // downloads once shared drives were exposed via WebDAV. Both
     // branches now share the correct `Read` permission — see the
     // post-D7 second AuthZ audit memo.)
-    let file = match resolve_or_legacy(&state, &path, drive_id).await {
+    let file = match find_resource(&state, &path, drive_id).await? {
         Some(ResolvedResource::File(f)) => {
             let resource = state
                 .mount_router
@@ -1339,7 +1346,7 @@ async fn handle_head(
     // Path resolution + `Read` check, same shape as PROPFIND/GET: resolver
     // first, mount-aware fallback second (#794), mount ids authorised
     // against the mount root. Metadata only — never load content for HEAD.
-    let Some(resolved) = resolve_or_legacy(&state, &path, drive_id).await else {
+    let Some(resolved) = find_resource(&state, &path, drive_id).await? else {
         return Err(AppError::not_found(format!("Resource not found: {}", path)));
     };
     let file = match resolved {
@@ -1388,51 +1395,19 @@ async fn handle_head(
     Ok(builder.body(Body::empty()).unwrap())
 }
 
-/// Resolve `path` to a user-owned resource using the optimized
-/// PathResolver first, falling back to the legacy `get_folder_by_path` /
-/// `get_file_by_path` lookups (the same ones GET uses) when the
-/// optimized resolver returns NotFound.
-///
-/// **Why the fallback exists**: the optimized resolver and the read-side
-/// `get_*_by_path` repositories don't always agree on what a "path"
-/// looks like. The drive-refactor migration rewrote the `path` column
-/// to strip the `My Folder - <user>/` prefix that the WebDAV dispatcher
-/// (`resolve_webdav_path`) still prepends — leaving an inconsistency
-/// where files PUT through the WebDAV surface stay reachable by GET
-/// (legacy lookup) but invisible to the optimized resolver (strict
-/// path-match). MOVE / DELETE / COPY previously 404'd on every
-/// root-level file because they only used the optimized resolver.
-///
-/// Cross-drive isolation is enforced in both branches: the optimized
-/// resolver scopes by `drive_id`; the fallback derives the caller's
-/// default `drive_id` and `get_folder_by_path` / `get_file_by_path`
-/// scope by that. Callsites in the fallback additionally run
-/// `authz.require(Permission::…, Resource::…)` per operation, matching
-/// the modern AuthZ path.
-async fn resolve_or_legacy(
+/// Whether a MOVE/COPY destination is taken.
+async fn destination_exists(
     state: &Arc<AppState>,
     path: &str,
     drive_id: Uuid,
-) -> Option<ResolvedResource> {
-    // `drive_id` is now passed in by the caller (already computed by
-    // `resolve_webdav_scope`) so the fallback probes stay consistent
-    // with the primary resolver — cross-drive URLs no longer silently
-    // fall back to the caller's default drive.
+) -> Result<bool, DomainError> {
+    // The resolver only knows database rows, not what is inside a mount.
     if let Some(resolver) = &state.path_resolver
-        && let Ok(r) = resolver.resolve_path_in_drive(path, drive_id).await
+        && state.mount_router.find_path(drive_id, path).is_none()
     {
-        return Some(r);
+        return resolver.exists_in_drive(path, drive_id).await;
     }
-
-    let folder_service = &state.applications.folder_service;
-    if let Ok(folder) = folder_service.get_folder_by_path(path, drive_id).await {
-        return Some(ResolvedResource::Folder(folder));
-    }
-    let file_retrieval = &state.applications.file_retrieval_service;
-    if let Ok(file) = file_retrieval.get_file_by_path(path, drive_id).await {
-        return Some(ResolvedResource::File(file));
-    }
-    None
+    Ok(find_resource(state, path, drive_id).await?.is_some())
 }
 
 /// Serve a GET for a file that lives inside an external mount: the bytes
@@ -1966,61 +1941,56 @@ async fn handle_put(
     let mut file_existed = false;
     let mut current_etag: Option<String> = None;
     let mut current_content_hash: Option<String> = None;
-    if let Some(resolver) = &state.path_resolver {
-        match resolver.resolve_path_in_drive(&path, drive_id).await {
-            Ok(ResolvedResource::File(f)) => {
-                let file_uuid = Uuid::parse_str(&f.id)
-                    .map_err(|_| AppError::not_found(format!("File not found: {}", path)))?;
-                state
-                    .authorization
-                    .require(
-                        Subject::User(user.id),
-                        Permission::Read,
-                        Resource::File(file_uuid),
-                    )
-                    .await?;
-                file_existed = true;
-                current_etag = Some(f.etag.clone());
-                current_content_hash = Some(f.content_hash.clone());
-            }
-            Ok(ResolvedResource::Folder(_)) => {
-                return Err(AppError::bad_request("Cannot PUT to a directory"));
-            }
-            Err(_) => {
-                // File doesn't exist — verify parent. RFC 4918 §9.7.1: missing
-                // parent MUST produce 409 Conflict, not 404.
-                let parent_path = path.rfind('/').map(|i| &path[..i]).unwrap_or("");
-                if !parent_path.is_empty() {
-                    let parent = resolver
-                        .resolve_path_in_drive(parent_path, drive_id)
+    // A file inside a mount has no row to compare with (#919).
+    let (path, existing) = find_create_target(&state, path, drive_id).await?;
+    match existing.filter(|hit| !matches!(hit, ResolvedResource::File(f) if is_external_id(&f.id)))
+    {
+        Some(ResolvedResource::File(f)) => {
+            let file_uuid = Uuid::parse_str(&f.id)
+                .map_err(|_| AppError::not_found(format!("File not found: {}", path)))?;
+            state
+                .authorization
+                .require(
+                    Subject::User(user.id),
+                    Permission::Read,
+                    Resource::File(file_uuid),
+                )
+                .await?;
+            file_existed = true;
+            current_etag = Some(f.etag.clone());
+            current_content_hash = Some(f.content_hash.clone());
+        }
+        Some(ResolvedResource::Folder(_)) => {
+            return Err(AppError::bad_request("Cannot PUT to a directory"));
+        }
+        None => {
+            // File doesn't exist — verify parent. RFC 4918 §9.7.1: missing
+            // parent MUST produce 409 Conflict, not 404.
+            let parent_path = path.rfind('/').map(|i| &path[..i]).unwrap_or("");
+            if !parent_path.is_empty() {
+                let parent = find_resource(&state, parent_path, drive_id)
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::conflict(format!("Parent folder not found: {}", parent_path))
+                    })?;
+                if let ResolvedResource::Folder(folder) = parent {
+                    let folder_uuid = Uuid::parse_str(&folder.id).map_err(|_| {
+                        AppError::conflict(format!("Parent folder not found: {}", parent_path))
+                    })?;
+                    state
+                        .authorization
+                        .require(
+                            Subject::User(user.id),
+                            Permission::Read,
+                            Resource::Folder(folder_uuid),
+                        )
                         .await
-                        .map_err(|_| {
-                            AppError::conflict(format!("Parent folder not found: {}", parent_path))
-                        })?;
-                    if let ResolvedResource::Folder(folder) = parent {
-                        let folder_uuid = Uuid::parse_str(&folder.id).map_err(|_| {
-                            AppError::conflict(format!("Parent folder not found: {}", parent_path))
-                        })?;
-                        state
-                            .authorization
-                            .require(
-                                Subject::User(user.id),
-                                Permission::Read,
-                                Resource::Folder(folder_uuid),
-                            )
-                            .await
-                            .map_err(|_| {
-                                AppError::conflict(format!(
-                                    "Parent folder not found: {}",
-                                    parent_path
-                                ))
-                            })?;
-                    } else {
-                        return Err(AppError::conflict(format!(
-                            "Parent path is a file, not a collection: {}",
-                            parent_path
-                        )));
-                    }
+                        .map_err(|e| hidden_parent(e, parent_path))?;
+                } else {
+                    return Err(AppError::conflict(format!(
+                        "Parent path is a file, not a collection: {}",
+                        parent_path
+                    )));
                 }
             }
         }
@@ -2434,12 +2404,12 @@ async fn handle_patch(
     let resolver = state.path_resolver.as_ref().ok_or_else(|| {
         AppError::method_not_allowed("PATCH requires WebDAV path resolver support")
     })?;
-    let file = match resolver.resolve_path_in_drive(&path, drive_id).await {
-        Ok(ResolvedResource::File(f)) => f,
-        Ok(ResolvedResource::Folder(_)) => {
+    let file = match found(resolver.resolve_path_in_drive(&path, drive_id).await)? {
+        Some(ResolvedResource::File(f)) => f,
+        Some(ResolvedResource::Folder(_)) => {
             return Err(AppError::conflict("Cannot PATCH a directory"));
         }
-        Err(_) => return Err(AppError::not_found(format!("File not found: {}", path))),
+        None => return Err(AppError::not_found(format!("File not found: {}", path))),
     };
     let file_uuid = Uuid::parse_str(&file.id)
         .map_err(|_| AppError::not_found(format!("File not found: {}", path)))?;
@@ -2637,26 +2607,10 @@ async fn handle_mkcol(
     }
 
     // Check whether the target itself already exists (file or folder → 405).
-    // `exists_in_drive` is an existence-only probe (returns a bool), so no
-    // per-resource authz is applicable here — the create call below is
-    // authorised via `Permission::Create` on the parent.
-    if let Some(resolver) = &state.path_resolver {
-        if resolver
-            .exists_in_drive(&path, drive_id)
-            .await
-            .unwrap_or(false)
-        {
-            return Err(AppError::new(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "Collection already exists",
-                "AlreadyExists",
-            ));
-        }
-    } else if folder_service
-        .get_folder_by_path(&path, drive_id)
-        .await
-        .is_ok()
-    {
+    // No per-resource authz here: the create call below is authorised via
+    // `Permission::Create` on the parent.
+    let (_, existing) = find_create_target(&state, path.clone(), drive_id).await?;
+    if existing.is_some() {
         return Err(AppError::new(
             StatusCode::METHOD_NOT_ALLOWED,
             "Collection already exists",
@@ -2680,8 +2634,8 @@ async fn handle_mkcol(
         // returned parent — the actual create then runs under
         // `Permission::Create` on the same folder inside `create_folder_with_perms`.
         if let Some(resolver) = &state.path_resolver {
-            match resolver.resolve_path_in_drive(&parent_path, drive_id).await {
-                Ok(ResolvedResource::Folder(f)) => {
+            match found(resolver.resolve_path_in_drive(&parent_path, drive_id).await)? {
+                Some(ResolvedResource::Folder(f)) => {
                     let folder_uuid = Uuid::parse_str(&f.id).map_err(|_| {
                         AppError::conflict(format!("Parent folder not found: {}", parent_path))
                     })?;
@@ -2693,17 +2647,15 @@ async fn handle_mkcol(
                             Resource::Folder(folder_uuid),
                         )
                         .await
-                        .map_err(|_| {
-                            AppError::conflict(format!("Parent folder not found: {}", parent_path))
-                        })?;
+                        .map_err(|e| hidden_parent(e, &parent_path))?;
                     Some(f.id)
                 }
-                Ok(ResolvedResource::File(_)) => {
+                Some(ResolvedResource::File(_)) => {
                     return Err(AppError::conflict(
                         "Parent path is a file, not a collection",
                     ));
                 }
-                Err(_) => {
+                None => {
                     return Err(AppError::conflict(format!(
                         "Parent folder not found: {}",
                         parent_path
@@ -2711,12 +2663,13 @@ async fn handle_mkcol(
                 }
             }
         } else {
-            match folder_service
-                .get_folder_by_path(&parent_path, drive_id)
-                .await
-            {
-                Ok(f) => Some(f.id),
-                Err(_) => {
+            match found(
+                folder_service
+                    .get_folder_by_path(&parent_path, drive_id)
+                    .await,
+            )? {
+                Some(f) => Some(f.id),
+                None => {
                     return Err(AppError::conflict(format!(
                         "Parent folder not found: {}",
                         parent_path
@@ -2865,7 +2818,7 @@ async fn handle_delete(
     // caller. Also preserves `QuotaExceeded → 507`,
     // `AlreadyExists → 409`, `InvalidInput → 400` shapes surfacing
     // through the standard error mapping.
-    match resolve_or_legacy(&state, &path, drive_id).await {
+    match find_resource(&state, &path, drive_id).await? {
         Some(ResolvedResource::Folder(folder)) => {
             folder_service
                 .delete_folder_with_perms(&folder.id, user.id)
@@ -3000,31 +2953,16 @@ async fn handle_move(
         return Ok(resp);
     }
 
-    let file_retrieval_service = &state.applications.file_retrieval_service;
     let folder_service = &state.applications.folder_service;
 
     // Resolve the source BEFORE the destination is touched: a missing
     // source must be a plain 404 with the destination untouched (#906).
-    let resolved = resolve_or_legacy(&state, &source_path, src_drive_id)
-        .await
+    let resolved = find_resource(&state, &source_path, src_drive_id)
+        .await?
         .ok_or_else(|| AppError::not_found(format!("Resource not found: {}", source_path)))?;
 
     // Probe destination existence for Overwrite semantics and 201 vs 204.
-    let dest_existed = if let Some(resolver) = &state.path_resolver {
-        resolver
-            .exists_in_drive(&destination_path, dst_drive_id)
-            .await
-            .unwrap_or(false)
-    } else {
-        folder_service
-            .get_folder_by_path(&destination_path, dst_drive_id)
-            .await
-            .is_ok()
-            || file_retrieval_service
-                .get_file_by_path(&destination_path, dst_drive_id)
-                .await
-                .is_ok()
-    };
+    let dest_existed = destination_exists(&state, &destination_path, dst_drive_id).await?;
 
     // The replaced resource is only dropped once the operation succeeded (#1015).
     let replaced = if dest_existed {
@@ -3033,8 +2971,8 @@ async fn handle_move(
                 "Destination already exists and Overwrite is F",
             ));
         }
-        resolve_or_legacy(&state, &destination_path, dst_drive_id)
-            .await
+        find_resource(&state, &destination_path, dst_drive_id)
+            .await?
             .map(|existing| Replaced {
                 node: existing.into(),
                 keep_file_in_trash: false,
@@ -3069,11 +3007,12 @@ async fn handle_move(
         let target_parent_id = if dest_parent_path.is_empty() {
             None
         } else {
-            match folder_service
-                .get_folder_by_path(dest_parent_path, dst_drive_id)
-                .await
-            {
-                Ok(parent) => {
+            match found(
+                folder_service
+                    .get_folder_by_path(dest_parent_path, dst_drive_id)
+                    .await,
+            )? {
+                Some(parent) => {
                     let parent_uuid = Uuid::parse_str(&parent.id).map_err(|_| {
                         AppError::conflict(format!(
                             "Destination parent not found: {}",
@@ -3090,7 +3029,7 @@ async fn handle_move(
                         .await?;
                     Some(parent.id)
                 }
-                Err(_) => {
+                None => {
                     return Err(AppError::conflict(format!(
                         "Destination parent not found: {}",
                         dest_parent_path
@@ -3239,7 +3178,6 @@ async fn handle_copy(
         .unwrap_or("infinity");
 
     // Get services from state
-    let file_retrieval_service = &state.applications.file_retrieval_service;
     let folder_service = &state.applications.folder_service;
 
     // Scope already resolved above; keep `path` alias for downstream code
@@ -3248,26 +3186,26 @@ async fn handle_copy(
 
     // Resolve the source BEFORE the destination is touched: a missing
     // source must be a plain 404 with the destination untouched (#906).
-    let resolved = resolve_or_legacy(&state, &source_path, src_drive_id)
-        .await
-        .ok_or_else(|| AppError::not_found(format!("Resource not found: {}", source_path)))?;
+    let source: Node = find_resource(&state, &source_path, src_drive_id)
+        .await?
+        .ok_or_else(|| AppError::not_found(format!("Resource not found: {}", source_path)))?
+        .into();
+
+    // A copy into a mount would become a database row in front of the file on
+    // disk; an empty folder would replace what is there for good.
+    if state.mount_router.is_mount_id(source.id())
+        || state
+            .mount_router
+            .find_path(dst_drive_id, &destination_path)
+            .is_some()
+    {
+        return Err(AppError::method_not_allowed(
+            "Copying to or from external mounts is not supported",
+        ));
+    }
 
     // Probe destination existence for Overwrite semantics and 201 vs 204.
-    let dest_existed = if let Some(resolver) = &state.path_resolver {
-        resolver
-            .exists_in_drive(&destination_path, dst_drive_id)
-            .await
-            .unwrap_or(false)
-    } else {
-        folder_service
-            .get_folder_by_path(&destination_path, dst_drive_id)
-            .await
-            .is_ok()
-            || file_retrieval_service
-                .get_file_by_path(&destination_path, dst_drive_id)
-                .await
-                .is_ok()
-    };
+    let dest_existed = destination_exists(&state, &destination_path, dst_drive_id).await?;
 
     // The replaced resource is only dropped once the operation succeeded (#1015).
     let replaced = if dest_existed {
@@ -3276,8 +3214,8 @@ async fn handle_copy(
                 "Destination already exists and Overwrite is F",
             ));
         }
-        resolve_or_legacy(&state, &destination_path, dst_drive_id)
-            .await
+        find_resource(&state, &destination_path, dst_drive_id)
+            .await?
             .map(|existing| Replaced {
                 node: existing.into(),
                 keep_file_in_trash: false,
@@ -3299,11 +3237,12 @@ async fn handle_copy(
     let target_parent_id = if dest_parent_path.is_empty() {
         None
     } else {
-        match folder_service
-            .get_folder_by_path(dest_parent_path, dst_drive_id)
-            .await
-        {
-            Ok(parent) => {
+        match found(
+            folder_service
+                .get_folder_by_path(dest_parent_path, dst_drive_id)
+                .await,
+        )? {
+            Some(parent) => {
                 let parent_uuid = Uuid::parse_str(&parent.id).map_err(|_| {
                     AppError::conflict(format!(
                         "Destination parent not found: {}",
@@ -3320,7 +3259,7 @@ async fn handle_copy(
                     .await?;
                 Some(parent.id)
             }
-            Err(_) => {
+            None => {
                 return Err(AppError::conflict(format!(
                     "Destination parent not found: {}",
                     dest_parent_path
@@ -3334,7 +3273,7 @@ async fn handle_copy(
         .applications
         .overwrite_service
         .copy_with_perms(
-            resolved.into(),
+            source,
             target_parent_id,
             dest_name.to_string(),
             depth != "0",
@@ -3400,12 +3339,8 @@ async fn handle_lock(
         Unmapped { parent_folder_id: Option<String> },
     }
 
-    let target = if let Ok(folder) = state
-        .applications
-        .folder_service
-        .get_folder_by_path(&path, drive_id)
-        .await
-    {
+    let (path, existing) = find_create_target(&state, path, drive_id).await?;
+    let target = if let Some(ResolvedResource::Folder(folder)) = &existing {
         let uuid = Uuid::parse_str(&folder.id)
             .map_err(|e| AppError::internal_error(format!("Folder id is not a UUID: {e}")))?;
         state
@@ -3417,12 +3352,7 @@ async fn handle_lock(
             )
             .await?;
         LockTarget::ExistingFolder
-    } else if let Ok(file) = state
-        .applications
-        .file_retrieval_service
-        .get_file_by_path(&path, drive_id)
-        .await
-    {
+    } else if let Some(ResolvedResource::File(file)) = &existing {
         let uuid = Uuid::parse_str(&file.id)
             .map_err(|e| AppError::internal_error(format!("File id is not a UUID: {e}")))?;
         state
@@ -3439,12 +3369,9 @@ async fn handle_lock(
         // (409 Conflict otherwise) and caller MUST have Create permission.
         let parent_path = path.rfind('/').map(|i| &path[..i]).unwrap_or("");
         let parent_folder_id = if !parent_path.is_empty() {
-            let parent = state
-                .applications
-                .folder_service
-                .get_folder_by_path(parent_path, drive_id)
-                .await
-                .map_err(|_| AppError::conflict("Parent folder not found for LOCK"))?;
+            let folders = &state.applications.folder_service;
+            let parent = found(folders.get_folder_by_path(parent_path, drive_id).await)?
+                .ok_or_else(|| AppError::conflict("Parent folder not found for LOCK"))?;
             let parent_uuid = Uuid::parse_str(&parent.id).map_err(|e| {
                 AppError::internal_error(format!("Parent folder id is not a UUID: {e}"))
             })?;
@@ -3731,7 +3658,7 @@ async fn handle_unlock(
         let scope = resolve_webdav_scope_or_405(&state, user.id, &path).await?;
         let drive_id = scope.drive_id;
         let db_path = scope.db_path;
-        if let Some(resource) = match resolve_or_legacy(&state, &db_path, drive_id).await {
+        if let Some(resource) = match find_resource(&state, &db_path, drive_id).await? {
             Some(ResolvedResource::Folder(f)) => Uuid::parse_str(&f.id).ok().map(Resource::Folder),
             Some(ResolvedResource::File(f)) => Uuid::parse_str(&f.id).ok().map(Resource::File),
             None => None,
