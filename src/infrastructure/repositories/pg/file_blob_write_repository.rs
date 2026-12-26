@@ -1933,6 +1933,29 @@ impl FileWritePort for FileBlobWriteRepository {
         Ok(swapped)
     }
 
+    async fn set_type_if_generic(
+        &self,
+        file_id: &str,
+        name: &str,
+        content_type: &str,
+        content_hash: &str,
+    ) -> Result<(), DomainError> {
+        // `category_order` is what the type filter reads, so both move together.
+        sqlx::query(
+            "UPDATE storage.files SET mime_type = $2, category_order = $3
+              WHERE id = $1::uuid AND blob_hash = $4
+                AND mime_type IN ('', 'application/octet-stream', 'binary/octet-stream')",
+        )
+        .bind(file_id)
+        .bind(content_type)
+        .bind(category_order_for(name, content_type))
+        .bind(content_hash)
+        .execute(self.pool.as_ref())
+        .await
+        .map_err(|e| DomainError::internal_error("FileBlobWrite", format!("set type: {e}")))?;
+        Ok(())
+    }
+
     async fn register_file_deferred(
         &self,
         name: String,
