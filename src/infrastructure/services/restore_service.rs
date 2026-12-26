@@ -24,6 +24,7 @@ use crate::application::dtos::backup_dto::{DumpFormat, RestoreCapabilities};
 use crate::application::ports::blob_storage_ports::BlobStorageBackend;
 use crate::common::errors::DomainError;
 use crate::infrastructure::services::backup_bundle::{BundleError, BundleReader};
+use crate::infrastructure::services::pg_tool::pg_tool;
 
 /// What a prepared (not yet promoted) restore produced.
 #[derive(Debug, Clone)]
@@ -87,15 +88,15 @@ impl RestoreService {
         let (tool, status) = match manifest.profile.dump_format() {
             DumpFormat::Custom => (
                 "pg_restore",
-                tokio::process::Command::new("pg_restore")
-                    .args(["--no-owner", "--no-privileges", "--dbname", &target_url])
+                pg_tool("pg_restore", &target_url)?
+                    .args(["--no-owner", "--no-privileges"])
                     .arg(&dump)
                     .status()
                     .await,
             ),
             DumpFormat::PlainSql => (
                 "psql",
-                tokio::process::Command::new("psql")
+                pg_tool("psql", &target_url)?
                     .args([
                         // ON_ERROR_STOP, because psql's DEFAULT is to carry on
                         // past a failed statement and exit 0 — a half-restored
@@ -107,8 +108,6 @@ impl RestoreService {
                         // green database empty rather than partially filled.
                         "--single-transaction",
                         "--quiet",
-                        "--dbname",
-                        &target_url,
                         "--file",
                     ])
                     .arg(&dump)

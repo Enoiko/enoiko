@@ -28,6 +28,7 @@ use crate::common::errors::DomainError;
 use crate::infrastructure::services::backup_bundle::{
     BundleLayout, BundleWriter, MANIFEST_FILE, sha256_file,
 };
+use crate::infrastructure::services::pg_tool::pg_tool;
 
 /// How many blob rows to read per page while copying.
 const BLOB_PAGE: i64 = 500;
@@ -212,9 +213,8 @@ impl BackupService {
         // `--no-owner` / `--no-privileges`: a bundle restores into whatever
         // role the target instance uses, which is not necessarily the one
         // that took it. Roles are deployment configuration, not data.
-        let mut cmd = tokio::process::Command::new("pg_dump");
-        cmd.arg(&self.database_url)
-            .args(["-F", format, "--no-owner", "--no-privileges"]);
+        let mut cmd = pg_tool("pg_dump", &self.database_url)?;
+        cmd.args(["-F", format, "--no-owner", "--no-privileges"]);
         for table in Self::excluded_data(profile) {
             // `--exclude-table-data`, NOT `--exclude-table`: the CREATE
             // TABLE stays, only the COPY block goes. A restore must still
