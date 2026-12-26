@@ -1190,6 +1190,68 @@ Authorization: Bearer {{owner_token}}
 
 HTTP 204
 
+# The link's own file is purged, its other grant stays. Every edit answered 500.
+POST {{base_url}}/api/files/upload
+Authorization: Bearer {{owner_token}}
+[MultipartFormData]
+folder_id: {{personal_root_id}}
+file: file,fixtures/hello.txt; text/plain
+
+HTTP 201
+[Captures]
+purged_file_id: jsonpath "$.id"
+
+POST {{base_url}}/api/shares
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{ "item_id": "{{purged_file_id}}", "item_type": "file", "password": "LinkPass123!" }
+
+HTTP 201
+[Captures]
+half_gone_share_id: jsonpath "$.id"
+
+PUT {{base_url}}/api/grants/role
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{
+  "subject":    { "type": "token", "id": "{{half_gone_share_id}}" },
+  "resource":   { "type": "folder", "id": "{{shared_root_id}}" },
+  "role":       "viewer",
+  "expires_at": "2099-01-01T00:00:00Z"
+}
+
+HTTP 200
+
+DELETE {{base_url}}/api/files/{{purged_file_id}}
+Authorization: Bearer {{owner_token}}
+
+HTTP 204
+
+DELETE {{base_url}}/api/trash/{{purged_file_id}}
+Authorization: Bearer {{owner_token}}
+
+HTTP 200
+
+PUT {{base_url}}/api/shares/{{half_gone_share_id}}
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{ "expires_at": "2098-01-01T00:00:00Z" }
+
+HTTP 200
+
+# The drive that is left still counts.
+PUT {{base_url}}/api/shares/{{half_gone_share_id}}
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{ "password": "" }
+
+HTTP 405
+
+DELETE {{base_url}}/api/shares/{{half_gone_share_id}}
+Authorization: Bearer {{owner_token}}
+
+HTTP 204
+
 
 # Cleanup the shared drive: empty (no content was added) → delete
 # via DELETE /api/drives/{id}. dp_owner is Owner so the call
