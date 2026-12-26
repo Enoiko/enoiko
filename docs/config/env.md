@@ -69,9 +69,24 @@ The server checks all these files when it starts, also those of a backend that i
 not in `OXICLOUD_STORAGE_ENTRIES`. A subcommand such as `enoiko backup` checks only
 the ones it reads.
 
-A `<NAME>_FILE` whose `<NAME>` is not a setting is ignored, like any other unknown
-variable. `DATABASE_URL` and variables without the `OXICLOUD_` prefix have no
-`_FILE` form.
+`DATABASE_URL` and variables without the `OXICLOUD_` prefix have no `_FILE` form.
+
+## Unknown variables
+
+A variable that starts with `OXICLOUD_` but is not a setting has no effect. The
+server names each one in a warning when it starts, with the setting it resembles if
+there is one, and goes on:
+
+```
+WARN OXICLOUD_SERVER_PROT is set but not recognised; it has no effect. Did you mean OXICLOUD_SERVER_PORT?
+```
+
+It is a typo, or a setting that was renamed or removed. `<NAME>_FILE` is known when
+`<NAME>` is. The value is never logged.
+
+On Kubernetes, a Service whose name starts with `oxicloud` can cause this warning:
+the cluster puts variables such as `OXICLOUD_PORT` into every pod of the namespace.
+`enableServiceLinks: false` in the pod spec stops that.
 
 ## Server
 

@@ -4514,6 +4514,25 @@ fn value_file_settings(vars: impl Iterator<Item = String>) -> Vec<String> {
         .collect()
 }
 
+/// Name every `OXICLOUD_*` variable that nothing reads: almost always a typo
+/// or a renamed setting. Needs tracing. Looks at names only, never at values.
+pub fn warn_unrecognised() {
+    let names = env::vars_os().map(|(name, _)| name.to_string_lossy().into_owned());
+    for (name, closest) in crate::common::config_file::unrecognised(names) {
+        let hint = closest.map_or(String::new(), |c| format!(". Did you mean {c}?"));
+        config_warning(
+            "config.unrecognised_variable",
+            &format!("{name} is set but not recognised; it has no effect{hint}"),
+        );
+    }
+}
+
+/// A complaint about the configuration that does not stop the start. In one
+/// place, so that a strict mode can refuse here (#136).
+fn config_warning(event: &'static str, message: &str) {
+    tracing::warn!(event, "{message}");
+}
+
 /// Serialises tests that mutate process env (edition 2024: `set_var` is
 /// `unsafe` because concurrent readers race).
 #[cfg(test)]

@@ -322,6 +322,53 @@ pub fn is_setting(name: &str) -> bool {
         })
 }
 
+/// Names with our prefix that are not settings but may be in the environment.
+/// `OXICLOUD_CONFIG` names the config file. `build.rs` sets the other two, and
+/// `cargo run` passes them on. A list, not a pattern, so that every addition
+/// is a visible decision.
+const NOT_SETTINGS: &[&str] = &["OXICLOUD_CONFIG", "OXICLOUD_TAG", "OXICLOUD_VERSION"];
+
+/// The `OXICLOUD_*` names among `names` that nothing reads, sorted, each with
+/// the setting it was probably meant to be (#136).
+pub fn unrecognised(names: impl Iterator<Item = String>) -> Vec<(String, Option<String>)> {
+    let mut unknown: Vec<_> = names
+        .filter(|name| name.starts_with("OXICLOUD_"))
+        .filter(|name| !NOT_SETTINGS.contains(&name.as_str()) && !is_setting(setting_of(name)))
+        .map(|name| {
+            let closest = closest_setting(&name);
+            (name, closest)
+        })
+        .collect();
+    unknown.sort();
+    unknown
+}
+
+/// The declared setting at most two typos away from `name`, in the same form.
+fn closest_setting(name: &str) -> Option<String> {
+    let base = setting_of(name);
+    let (distance, var) = KNOWN
+        .iter()
+        .map(|(_, var)| (edit_distance(base, var), *var))
+        .min()?;
+    (distance <= 2).then(|| format!("{var}{}", &name[base.len()..]))
+}
+
+/// Levenshtein distance.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut diagonal = i;
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let replace = diagonal + usize::from(x != *y);
+            diagonal = row[j + 1];
+            row[j + 1] = replace.min(diagonal + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()]
+}
+
 /// What went wrong while reading a config file.
 #[derive(Debug)]
 pub enum ConfigFileError {
@@ -663,6 +710,66 @@ mod tests {
         }
     }
 
+    fn unknown(names: &[&str]) -> Vec<(String, Option<String>)> {
+        unrecognised(names.iter().map(|name| name.to_string()))
+    }
+
+    #[test]
+    fn a_typo_is_reported_with_the_setting_it_resembles() {
+        let hint = |name: &str, closest: Option<&str>| {
+            assert_eq!(
+                unknown(&[name]),
+                [(name.to_string(), closest.map(str::to_string))]
+            );
+        };
+        hint("OXICLOUD_SERVER_PROT", Some("OXICLOUD_SERVER_PORT"));
+        hint("OXICLOUD_BASEURL", Some("OXICLOUD_BASE_URL"));
+        hint("OXICLOUD_JWT_SECRT_FILE", Some("OXICLOUD_JWT_SECRET_FILE"));
+        hint("OXICLOUD_NON_EXISTING_VARIABLE", None);
+        hint("OXICLOUD_NON_EXISTING_VARIABLE_FILE", None);
+        // Not the entry form: no entry name between the prefix and the key.
+        hint("OXICLOUD_STORAGE_S3_BUCKET", None);
+        hint("OXICLOUD_STORAGE_prod_S3_BUKET", None);
+    }
+
+    #[test]
+    fn what_the_server_knows_is_not_reported() {
+        let mut names: Vec<String> = KNOWN.iter().map(|(_, var)| var.to_string()).collect();
+        names.extend(
+            ENTRY_KEYS
+                .iter()
+                .map(|key| format!("OXICLOUD_STORAGE_s3_prod_{key}")),
+        );
+        names.extend(names.clone().iter().map(|name| format!("{name}_FILE")));
+        names.extend(NOT_SETTINGS.iter().map(|name| name.to_string()));
+        names.extend(["PATH", "DATABASE_URL", "ENOIKO_X", "MY_OXICLOUD_X"].map(String::from));
+        assert_eq!(unrecognised(names.into_iter()), []);
+    }
+
+    /// Every name in the files we ship or start the server with, also in
+    /// comments. A name that ends in `_` is a group, as in `OXICLOUD_SMTP_*`.
+    #[test]
+    fn shipped_files_name_only_settings() {
+        // env.md: a renamed setting, and the examples for unknown variables.
+        const NAMED_AS_UNKNOWN: &[&str] = &[
+            "OXICLOUD_RT_WS_KEEPALIVE_SECONDS",
+            "OXICLOUD_SERVER_PROT",
+            "OXICLOUD_PORT",
+        ];
+        for (file, at_least) in [("example.env", 190), ("docs/config/env.md", 160)] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+            let text = std::fs::read_to_string(&path).expect("file is shipped");
+            let names: std::collections::BTreeSet<String> = text
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|word| word.starts_with("OXICLOUD_") && !word.ends_with('_'))
+                .filter(|word| !NAMED_AS_UNKNOWN.contains(word))
+                .map(str::to_string)
+                .collect();
+            assert!(names.len() >= at_least, "{file}: only {}", names.len());
+            assert_eq!(unrecognised(names.into_iter()), [], "{file}");
+        }
+    }
+
     /// The shipped example is the first thing an operator copies, so it must
     /// satisfy the same schema the server enforces.
     ///
@@ -715,7 +822,7 @@ mod tests {
                             continue;
                         }
                         if body[..idx].ends_with("env::")
-                            && !META.contains(&name)
+                            && !NOT_SETTINGS.contains(&name)
                             && !name.contains('…')
                         {
                             direct.push(format!("{name} in {}", path.display()));
@@ -727,10 +834,6 @@ mod tests {
                 }
             }
         }
-
-        // `OXICLOUD_CONFIG` names the file itself — it cannot be set from
-        // inside it, so it is deliberately absent from the table.
-        const META: &[&str] = &["OXICLOUD_CONFIG"];
 
         let (mut found, mut direct) = (Vec::new(), Vec::new());
         scan(
@@ -744,7 +847,7 @@ mod tests {
         assert!(found.len() > 100, "the scan found suspiciously little");
         let missing: Vec<_> = found
             .iter()
-            .filter(|name| !META.contains(&name.as_str()))
+            .filter(|name| !NOT_SETTINGS.contains(&name.as_str()))
             .filter(|name| !KNOWN.iter().any(|(_, var)| var == name))
             .collect();
         assert!(
