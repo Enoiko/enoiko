@@ -119,26 +119,41 @@ Covers all 32 open upstream PRs as of 2026-12-22 plus what has already landed
 here. Twelve authors; the two largest rows (#791 at +14k, #966 at +15k) are each
 bigger than everything Pldnwlf has open combined.
 
-**@Pldnwlf is contributing here directly.** They have been in touch and will
-fix issues on Enoiko rather than only upstream — which matters to this table,
-because they author **eight** of the open `triage` rows, more than anyone else.
+**@Pldnwlf is contributing here directly**, and that has now played out:
+**all thirteen of their rows read `merged`** — none is still in `triage`. The
+paragraph here used to say they authored eight of the open `triage` rows and
+to ask before picking one of theirs. There is nothing left to ask about, so
+the advice is kept for the next contributor in that position rather than for
+them:
 
-So ask before picking one of theirs. A pick resolves the bug but spends their
-design twice and credits it once, and the same reasoning already applies to
-#791: the author bringing a change here against our current code beats us
-reinterpreting their patch against code they have never seen. Where they would
-rather we took the upstream patch, the pick is still the right move — the point
-is that the question now has someone to ask.
+> Ask before picking someone's open row. A pick resolves the bug but spends
+> their design twice and credits it once — the author bringing a change here
+> against our current code beats us reinterpreting their patch against code
+> they have never seen. Where they would rather we took the upstream patch,
+> the pick is still the right move; the point is that the question has someone
+> to ask.
+
+Their contribution did not stop at authoring. Two code-reading reviews of
+merged picks found real defects our suites missed — #918 (*a blob read error
+is not proof of absence*) and [#159](https://github.com/Enoiko/enoiko/issues/159)
+(the same invariant in the WebDAV LOCK path, where a failed lookup now writes
+a file). Both were reported with "I did not run it", and both reproduced
+exactly.
 
 **These are our bugs too.** This repo inherited 441 commits of that code, so a
 real bug there is a real bug here until triage proves otherwise. Triage asks one
 question per row: *is this bug still present in Enoiko's current code?*
 
-Why the `pending` ones are stuck rather than rejected: upstream's
-`Security Audit` fails on 8 advisories its 55-entry `.cargo/audit.toml` does not
-cover, and merges appear to run newest-first and stop at the first red PR — so
-#903 has been green, mergeable and untouched since 8 December. Nothing has
-merged upstream since 13 December.
+**No row is `pending` any more** — every pick that had a branch has landed.
+The paragraph here used to explain why they were stuck: upstream's
+`Security Audit` fails on 8 advisories its 55-entry `.cargo/audit.toml` does
+not cover, and merges appeared to run newest-first and stop at the first red
+PR, leaving #903 green, mergeable and untouched since 8 December.
+
+That stall has partly broken: **#1024 merged upstream on 2026-12-25**, the
+first since 13 December. #903 is still open there. Our picks never depended on
+it — a `merged` row here keeps its upstream ref precisely because the upstream
+PR can stay open indefinitely, as #1016 and #1023 still are.
 
 `area` is a FIRST-PASS READ OF THE TITLE, not a judgement — correct it when you
 triage the row.
@@ -184,15 +199,17 @@ not an omission here, and `—` says so rather than leaving the cell ambiguous.
 
 | upstream | issue | author | area | +lines | decision | enoiko | what |
 |---|---|---|---|---|---|---|---|
-| [#1024](https://github.com/AtalayaLabs/oxicloud/pull/1024) | — | dburman | security | +88 | `pending` | [Enoiko#157](https://github.com/Enoiko/enoiko/pull/157)] | fix(tls): install `aws-lc-rs` as the process-wide rustls provider so outbound HTTPS and SMTP offer `X25519MLKEM768`. Real gap here — nothing installed a provider, so reqwest (OIDC, WOPI, webhooks, GeoIP), lettre and ureq fell back to `ring` and offered classical groups only. **S3 was never affected**: `aws-smithy-http-client` enables `prefer-post-quantum` itself, so the SDK has offered the hybrid group all along; `sqlx` keeps `ring` and stays classical. Two amendments on pick: the `install_default()` result is logged to `audit` instead of discarded (a posture control that fails open must say so), and the call sits before `main`'s PDF-child dispatch so "no TLS client precedes the provider" holds by construction. Also corrected `docs/architecture/cryptographic-posture.md`, which called outbound TLS posture "not in this repository" — true of inbound, false of outbound. |
-| [#1022](https://github.com/AtalayaLabs/oxicloud/pull/1022) | — | Pldnwlf | security | +6284 | `pending` | [Enoiko#137](https://github.com/Enoiko/enoiko/pull/137) | fix: hardening pass (authz, OIDC, WOPI, uploads, parsing) — see 7 |
-| [#1013](https://github.com/AtalayaLabs/oxicloud/pull/1013) | [#910](https://github.com/AtalayaLabs/oxicloud/issues/910) | Pldnwlf | authz | +231 | `triage` | — | fix(folders): refuse cyclic moves, require Delete for cross-drive moves (#910) |
-| [#1002](https://github.com/AtalayaLabs/oxicloud/pull/1002) | — | Pldnwlf | authz | +156 | `triage` | — | fix(groups): include Internal group in caller_group_ids |
+| [#1023](https://github.com/AtalayaLabs/oxicloud/pull/1023) | — | voidmatcha | test | +10 | `merged` | [Enoiko#158](https://github.com/Enoiko/enoiko/pull/158) | test(e2e): a password reset by an admin must leave the user able to sign in with the new one — `admin.spec.ts` resets, then logs in from a second browser context with the new password. The reset path had coverage that it *returns* a new password; nothing proved the credential it returns works. Small, and the kind of gap only an end-to-end check closes: every layer below reports success either way. |
+| [#1024](https://github.com/AtalayaLabs/oxicloud/pull/1024) | — | dburman | security | +88 | `merged` | [Enoiko#157](https://github.com/Enoiko/enoiko/pull/157) | fix(tls): install `aws-lc-rs` as the process-wide rustls provider so outbound HTTPS and SMTP offer `X25519MLKEM768`. Real gap here — nothing installed a provider, so reqwest (OIDC, WOPI, webhooks, GeoIP), lettre and ureq fell back to `ring` and offered classical groups only. **S3 was never affected**: `aws-smithy-http-client` enables `prefer-post-quantum` itself, so the SDK has offered the hybrid group all along; `sqlx` keeps `ring` and stays classical. Two amendments on pick: the `install_default()` result is logged to `audit` instead of discarded (a posture control that fails open must say so), and the call sits before `main`'s PDF-child dispatch so "no TLS client precedes the provider" holds by construction. Also corrected `docs/architecture/cryptographic-posture.md`, which called outbound TLS posture "not in this repository" — true of inbound, false of outbound. |
+| [#1022](https://github.com/AtalayaLabs/oxicloud/pull/1022) | — | Pldnwlf | security | +6284 | `merged` | [Enoiko#137](https://github.com/Enoiko/enoiko/pull/137) | fix: hardening pass (authz, OIDC, WOPI, uploads, parsing) — see 7 |
+| [#1013](https://github.com/AtalayaLabs/oxicloud/pull/1013) | [#910](https://github.com/AtalayaLabs/oxicloud/issues/910) | Pldnwlf | authz | +231 | `merged` | [Enoiko#139](https://github.com/Enoiko/enoiko/pull/139) | fix(folders): refuse cyclic moves, require Delete for cross-drive moves (#910) |
+| [#1002](https://github.com/AtalayaLabs/oxicloud/pull/1002) | — | Pldnwlf | authz | +156 | `merged` | [Enoiko#140](https://github.com/Enoiko/enoiko/pull/140) | fix(groups): include Internal group in caller_group_ids |
 | [#948](https://github.com/AtalayaLabs/oxicloud/pull/948) | — | p-w | authz | +11 | `superseded` | `36c8c6a3` | Enforce read authorization on collaboration awareness frames |
 | [#939](https://github.com/AtalayaLabs/oxicloud/pull/939) | [#922](https://github.com/AtalayaLabs/oxicloud/issues/922) | wesleyhawes | authz | +177 | `reimplemented` | [Enoiko#116](https://github.com/Enoiko/enoiko/pull/116) | fix: honor base path in public share allowlist |
 | [#937](https://github.com/AtalayaLabs/oxicloud/pull/937) | [#913](https://github.com/AtalayaLabs/oxicloud/issues/913) | EdouardVanbelle | authz | — | `merged` | `fd7dcae0` | fix(favorites, recent): cleanup rows on grant loss |
 | [#931](https://github.com/AtalayaLabs/oxicloud/pull/931) | [#914](https://github.com/AtalayaLabs/oxicloud/issues/914) | Pldnwlf | authz | +82 | `merged` | [Enoiko#114](https://github.com/Enoiko/enoiko/pull/114) | fix(ocs): honour expose_system_users in sharee search (#914) |
-| [#1012](https://github.com/AtalayaLabs/oxicloud/pull/1012) | [#918](https://github.com/AtalayaLabs/oxicloud/issues/918) | Pldnwlf | integrity | +106 | `triage` | — | fix(storage): never treat a blob read error as absent (#918) |
+| [#1012](https://github.com/AtalayaLabs/oxicloud/pull/1012) | [#918](https://github.com/AtalayaLabs/oxicloud/issues/918) | Pldnwlf | integrity | +106 | `merged` | [Enoiko#138](https://github.com/Enoiko/enoiko/pull/138) | fix(storage): never treat a blob read error as absent (#918) |
+| [#1020](https://github.com/AtalayaLabs/oxicloud/pull/1020) | [#1015](https://github.com/AtalayaLabs/oxicloud/issues/1015) | Pldnwlf | integrity | +1429 | `merged` | [Enoiko#146](https://github.com/Enoiko/enoiko/pull/146) | fix(webdav): keep the destination when MOVE/COPY is refused (#1015) |
 | [#989](https://github.com/AtalayaLabs/oxicloud/pull/989) | — | swissiety | integrity | +2931 | `triage` | — | fix(webdav): honour If-Match / If-None-Match on DELETE in the webdav/nextcloud surface |
 | [#963](https://github.com/AtalayaLabs/oxicloud/pull/963) | — | colorcube | integrity | +819 | `merged` | [Enoiko#123](https://github.com/Enoiko/enoiko/pull/123) | fix(dav): honor If-Match / If-None-Match preconditions on PUT and DELETE (412) |
 | [#940](https://github.com/AtalayaLabs/oxicloud/pull/940) | [#920](https://github.com/AtalayaLabs/oxicloud/issues/920) | wesleyhawes | integrity | +146 | `merged` | [Enoiko#121](https://github.com/Enoiko/enoiko/pull/121) | fix(webdav): enforce If-Match atomically on PUT |
@@ -207,17 +224,17 @@ not an omission here, and `—` says so rather than leaving the cell ambiguous.
 | [#986](https://github.com/AtalayaLabs/oxicloud/pull/986) | — | swissiety | ux | +150 | `triage` | — | ux(auth): prefill login identifier |
 | [#985](https://github.com/AtalayaLabs/oxicloud/pull/985) | — | swissiety | ux | +277 | `triage` | — | ux(auth): mail the verification link directly at registration, if verified_email is required |
 | [#1017](https://github.com/AtalayaLabs/oxicloud/pull/1017) | [#420](https://github.com/AtalayaLabs/oxicloud/issues/420) | DearMoon50 | other | +25 | `declined` | as a pick — see 6 | nix: read the module secrets when the service starts, not at evaluation |
-| [#1014](https://github.com/AtalayaLabs/oxicloud/pull/1014) | [#921](https://github.com/AtalayaLabs/oxicloud/issues/921) | Pldnwlf | other | +102 | `triage` | — | perf(listing): one attached-preview lookup per thumbnail, sort indexes (#921) |
+| [#1014](https://github.com/AtalayaLabs/oxicloud/pull/1014) | [#921](https://github.com/AtalayaLabs/oxicloud/issues/921) | Pldnwlf | other | +102 | `merged` | [Enoiko#143](https://github.com/Enoiko/enoiko/pull/143) | perf(listing): one attached-preview lookup per thumbnail, sort indexes (#921) |
 | [#1010](https://github.com/AtalayaLabs/oxicloud/pull/1010) | — | Manoj Kumar | other | — | `merged` | `06f57244` | fix(nextcloud): assemble chunked uploads in numeric chunk order |
 | [#1003](https://github.com/AtalayaLabs/oxicloud/pull/1003) | — | Pldnwlf | other | — | `merged` | `300a4353` | fix(docker): healthcheck via 127.0.0.1 |
 | [#996](https://github.com/AtalayaLabs/oxicloud/pull/996) | — | vitstradal | other | +20 | `merged` | [Enoiko#122](https://github.com/Enoiko/enoiko/pull/122) | fix(share): an office document on a public link no longer opens the editor |
-| [#994](https://github.com/AtalayaLabs/oxicloud/pull/994) | [#970](https://github.com/AtalayaLabs/oxicloud/issues/970) | Pldnwlf | other | +110 | `triage` | — | fix(quota): charge upload delta to the drive owner (#970) |
-| [#932](https://github.com/AtalayaLabs/oxicloud/pull/932) | — | Pldnwlf | other | +253 | `triage` | — | fix(i18n): add missing en.json keys and pin code keys against en.json |
-| [#926](https://github.com/AtalayaLabs/oxicloud/pull/926) | — | Pldnwlf | other | +248 | `triage` | — | fix(theme-loader): build and load themes on Windows |
+| [#994](https://github.com/AtalayaLabs/oxicloud/pull/994) | [#970](https://github.com/AtalayaLabs/oxicloud/issues/970) | Pldnwlf | other | +110 | `merged` | [Enoiko#141](https://github.com/Enoiko/enoiko/pull/141) | fix(quota): charge upload delta to the drive owner (#970) |
+| [#932](https://github.com/AtalayaLabs/oxicloud/pull/932) | — | Pldnwlf | other | +253 | `merged` | [Enoiko#144](https://github.com/Enoiko/enoiko/pull/144) | fix(i18n): add missing en.json keys and pin code keys against en.json |
+| [#926](https://github.com/AtalayaLabs/oxicloud/pull/926) | — | Pldnwlf | other | +248 | `merged` | [Enoiko#142](https://github.com/Enoiko/enoiko/pull/142) | fix(theme-loader): build and load themes on Windows |
 | — | duydl | other | — | `merged` | `763431c4` | Pre-provision approved SSO accounts without replacing canonical identity |
 | — | duydl | other | — | `merged` | `ca0ac03f` | Document admin-group role mapping on returning SSO sign-in |
 | — | duydl | other | — | `merged` | `e863299e` | Synchronize returning OIDC administrator groups |
-| [#1004](https://github.com/AtalayaLabs/oxicloud/pull/1004) | [#1001](https://github.com/AtalayaLabs/oxicloud/issues/1001) | Pldnwlf | feature | +718 | `triage` | — | feat(oidc): restrict login to allowed groups, configurable groups claim |
+| [#1004](https://github.com/AtalayaLabs/oxicloud/pull/1004) | [#1001](https://github.com/AtalayaLabs/oxicloud/issues/1001) | Pldnwlf | feature | +718 | `merged` | [Enoiko#145](https://github.com/Enoiko/enoiko/pull/145) | feat(oidc): restrict login to allowed groups, configurable groups claim |
 | [#975](https://github.com/AtalayaLabs/oxicloud/pull/975) | — | alan7000 | feature | +2318 | `merged` | [Enoiko#93](https://github.com/Enoiko/enoiko/pull/93) | feat(wopi): support view-only fallback and convert-and-edit workflow via PutRelativeFile |
 | [#966](https://github.com/AtalayaLabs/oxicloud/pull/966) | — | alan7000 | feature | +15381 | `merged` | [Enoiko#92](https://github.com/Enoiko/enoiko/pull/92) | feat(files): add move/copy conflict resolution, recursive folder merge, and same-parent duplicate — landed as 5 commits, so the PR is named rather than one of them |
 | [#903](https://github.com/AtalayaLabs/oxicloud/pull/903) | [#556](https://github.com/AtalayaLabs/oxicloud/issues/556) | Pldnwlf | feature | +390 | `merged` | `4bf949ac` | feat(config): support Docker-secrets *_FILE env vars — landed via [Enoiko#87](https://github.com/Enoiko/enoiko/pull/87); `docs/config/env.md` documents it |

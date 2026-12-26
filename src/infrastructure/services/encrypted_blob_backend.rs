@@ -49,9 +49,9 @@
 //!   `[nonce][ciphertext][tag]`; otherwise return raw bytes.
 //!
 //! Collision probability: 2⁻⁴⁰ per blob for random legacy bytes to
-//! start with `"OXCPT"`. If it happens, subsequent version / key_fp
-//! checks fail with a hard error (`UnsupportedBlobVersion` or
-//! `NoKeyForBlob`) — never silent misread.
+//! start with `"OXCPT"`. Uploaded content can start with it on purpose
+//! (a copy of a blob store), so bytes that match the blob's own hash are
+//! returned as they are before the header is believed.
 //!
 //! **IMPORTANT**: BLAKE3 hashing is performed on the *plaintext* by
 //! `BlobHandler` before this layer sees the blob, so content-addressable
@@ -377,6 +377,13 @@ impl EncryptedBlobBackend {
             )
         })
         .await?;
+        // Every frame is longer than its payload, so equal length means the
+        // bytes were stored raw and the header belongs to the content.
+        let format = if plaintext.len() == len {
+            BlobFormat::Legacy
+        } else {
+            format
+        };
         Ok((plaintext, format))
     }
 }
@@ -560,7 +567,7 @@ fn write_plaintext_v1(data: &[u8]) -> Bytes {
 /// Read dispatch — the K2 core. Given a fetched blob and the
 /// wrapper's pair table, returns plaintext.
 ///
-/// * `OXCPT` at position 0 → **v1 path**:
+/// * `OXCPT` at position 0 → raw bytes if they match the hash, else **v1 path**:
 ///   * version check (only `0x0001` accepted today);
 ///   * `key_fp == [0u8; 8]` → plaintext-v1 → return post-header
 ///     bytes as-is;
@@ -584,9 +591,7 @@ fn write_plaintext_v1(data: &[u8]) -> Bytes {
 ///
 /// Never falls through silently: every failure returns a distinct
 /// typed error (`UnsupportedBlobVersion`, `NoKeyForBlob`, AEAD tag
-/// failure). Random legacy bytes matching `OXCPT` (2⁻⁴⁰) fail the
-/// subsequent version/key_fp check with a hard error, not silent
-/// garbage.
+/// failure).
 fn read_dispatch(
     pairs: &[KeyPair],
     fp_ciphers: &HashMap<[u8; KEY_FP_SIZE], Arc<Aes256Gcm>>,
@@ -596,6 +601,11 @@ fn read_dispatch(
     encrypted: Vec<u8>,
 ) -> Result<Bytes, DomainError> {
     if encrypted.len() >= 5 && &encrypted[..5] == OXCPT_MAGIC {
+        // Content stored raw may itself start with a frame; unwrapping it
+        // would drop bytes, and a rotate would make that permanent.
+        if is_raw_plaintext(expected_hash, &encrypted) {
+            return Ok(Bytes::from(encrypted));
+        }
         return read_v1(fp_ciphers, encrypted);
     }
     match head_cipher {
@@ -651,16 +661,7 @@ fn read_dispatch(
             // failed. Emits an audit line so operators can spot
             // pre-encryption blobs and decide whether to re-write
             // them under the head via rotate.
-            if hex_matches_blake3(expected_hash, &encrypted) {
-                tracing::info!(
-                    target: "audit",
-                    event = "encryption.legacy_plaintext_rescued",
-                    hash = %expected_hash,
-                    size = encrypted.len(),
-                    "🩹 legacy plaintext blob served via BLAKE3 rescue — no configured key \
-                     decrypted it, but content hash matched. Run backend_rotate to re-write \
-                     under the current head."
-                );
+            if is_raw_plaintext(expected_hash, &encrypted) {
                 return Ok(Bytes::from(encrypted));
             }
             Err(DomainError::internal_error(
@@ -673,11 +674,27 @@ fn read_dispatch(
     }
 }
 
+/// True if the stored bytes are the content itself, not a frame around it.
+fn is_raw_plaintext(expected_hash: &str, stored: &[u8]) -> bool {
+    let raw = hex_matches_blake3(expected_hash, stored);
+    if raw {
+        tracing::info!(
+            target: "audit",
+            event = "encryption.legacy_plaintext_rescued",
+            hash = %expected_hash,
+            size = stored.len(),
+            "🩹 unframed plaintext blob served via BLAKE3 match. Run backend_rotate to \
+             re-write it under the current head."
+        );
+    }
+    raw
+}
+
 /// Return true iff `expected_hex` is a valid 32-byte BLAKE3 hex
 /// digest AND matches `blake3(bytes)`. Case-insensitive on hex.
 ///
-/// Kept out of the hot path — only called from the legacy-fallback
-/// last-resort branch when every AES key already failed.
+/// Runs once per read of a framed blob (≤ 1 MiB for CDC chunks), and as
+/// the last resort for a legacy blob no key opens.
 fn hex_matches_blake3(expected_hex: &str, bytes: &[u8]) -> bool {
     if expected_hex.len() != 64 {
         return false;
@@ -1712,8 +1729,7 @@ mod tests {
     }
 
     /// Malformed v1 blob (correct magic, unknown version bytes) →
-    /// hard error, never silent misread. Guards against the
-    /// theoretical 2⁻⁴⁰ magic-collision case on random legacy data.
+    /// hard error, never silent misread.
     #[tokio::test]
     async fn unknown_v1_version_returns_hard_error() {
         let tmp = TempDir::new().unwrap();
@@ -1858,6 +1874,78 @@ mod tests {
         // Confirms the rotate decision: current != head_format →
         // rewrite (key rotation case).
         assert_ne!(current, reader.head_format());
+    }
+
+    // Raw content that itself begins with a v1 frame, e.g. an uploaded copy of
+    // a blob store: the header was believed before the content hash, so reads
+    // lost bytes or failed, and backend_rotate made the loss permanent.
+    #[tokio::test]
+    async fn raw_content_starting_with_a_frame_is_returned_whole() {
+        let key = [7u8; 32];
+        let own = KeyPair::new_aes_gcm(key);
+        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+        let contents = [
+            ("plaintext-v1 frame", write_plaintext_v1(b"inner payload")),
+            (
+                "frame, unknown key",
+                encrypt_v1(&cipher, [9u8; 8], b"inner").unwrap(),
+            ),
+            (
+                "frame, own key",
+                encrypt_v1(&cipher, own.key_fp(), b"inner").unwrap(),
+            ),
+            (
+                "magic only",
+                Bytes::from_static(b"OXCPT and some text after it"),
+            ),
+        ];
+        let mut bad = Vec::new();
+        for (name, data) in &contents {
+            for (head, pair) in [("aes", own.clone()), ("none", KeyPair::new_none())] {
+                let dir = TempDir::new().unwrap();
+                let local = Arc::new(LocalBlobBackend::new(dir.path()));
+                local.initialize().await.unwrap();
+                let hash = blake3::hash(data).to_hex().to_string();
+                local
+                    .put_blob_from_bytes(&hash, data.clone())
+                    .await
+                    .unwrap();
+                let backend = EncryptedBlobBackend::new(local, vec![pair]);
+
+                let full = match backend.get_blob_stream(&hash).await {
+                    Ok(s) => collect_stream(s).await,
+                    Err(e) => Err(e),
+                };
+                if full.as_deref().ok() != Some(&data[..]) {
+                    bad.push(format!("{name}, head {head}: full read"));
+                }
+                let part = match backend.get_blob_range_stream(&hash, 3, Some(20)).await {
+                    Ok(s) => collect_stream(s).await,
+                    Err(e) => Err(e),
+                };
+                if part.as_deref().ok() != Some(&data[3..20]) {
+                    bad.push(format!("{name}, head {head}: ranged read"));
+                }
+                // The steps of backend_rotate: it must rewrite, and lose nothing.
+                let Ok((bytes, format)) = backend.read_and_classify(&hash).await else {
+                    bad.push(format!("{name}, head {head}: rotate read"));
+                    continue;
+                };
+                if format == backend.head_format() {
+                    bad.push(format!("{name}, head {head}: rotate skips it"));
+                    continue;
+                }
+                backend
+                    .put_blob_from_bytes_replace(&hash, bytes)
+                    .await
+                    .unwrap();
+                let (after, format) = backend.read_and_classify(&hash).await.unwrap();
+                if after != *data || format != backend.head_format() {
+                    bad.push(format!("{name}, head {head}: after rotate"));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "misread:\n{}", bad.join("\n"));
     }
 
     /// Legacy blob (no OXCPT header) encrypted under a NON-head pair

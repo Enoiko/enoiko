@@ -1067,6 +1067,12 @@ pub const LEGACY_STORAGE_BACKEND_VARS: &[&str] = &[
     "OXICLOUD_AZURE_ENDPOINT_URL",
     "OXICLOUD_STORAGE_ENCRYPTION_ENABLED",
     "OXICLOUD_STORAGE_ENCRYPTION_KEY",
+    // Secret twins: a key given only as a file must not look like "no config".
+    "OXICLOUD_S3_ACCESS_KEY_FILE",
+    "OXICLOUD_S3_SECRET_KEY_FILE",
+    "OXICLOUD_AZURE_ACCOUNT_KEY_FILE",
+    "OXICLOUD_AZURE_SAS_TOKEN_FILE",
+    "OXICLOUD_STORAGE_ENCRYPTION_KEY_FILE",
 ];
 
 /// Parse the multi-entry storage config from env vars.
@@ -7030,9 +7036,8 @@ mod tests {
     // any post-test cleanup — safer against a panic mid-test.
     mod storage_entry_parser {
         use super::*;
-        use std::sync::Mutex;
-
-        static ENV_GUARD: Mutex<()> = Mutex::new(());
+        // Shared: other modules' tests set storage `_FILE` vars this parser reads.
+        use crate::common::config::ENV_TEST_LOCK as ENV_GUARD;
 
         /// Every env var the parser reads. Wiped before each test so
         /// leftover state from another test (or from the developer's
@@ -7074,7 +7079,7 @@ mod tests {
         ];
 
         fn wipe_env() {
-            for k in ALL_PARSER_VARS {
+            for k in ALL_PARSER_VARS.iter().chain(LEGACY_STORAGE_BACKEND_VARS) {
                 // SAFETY: the ENV_GUARD mutex serialises all env
                 // mutation inside this module; the outer test harness
                 // makes no other calls to `set_var`/`remove_var` from
@@ -7147,6 +7152,79 @@ mod tests {
             assert_eq!(pairs.len(), 1);
             assert_eq!(pairs[0].cipher, CipherKind::AesGcm256);
             assert_eq!(pairs[0].key_material, Some([0u8; 32]));
+        }
+
+        // With only the `_FILE` form set no entry was synthesized, and blobs
+        // were stored unencrypted while the operator had configured a key.
+        // Blobs written that way must stay readable once the key applies.
+        #[tokio::test]
+        async fn legacy_key_file_encrypts_and_still_reads_earlier_plaintext() {
+            use crate::application::ports::blob_storage_ports::BlobStorageBackend;
+            use crate::infrastructure::services::encrypted_blob_backend::BlobFormat;
+            use crate::infrastructure::services::entry_backend::build_entry_backend_typed;
+            use crate::infrastructure::services::local_blob_backend::LocalBlobBackend;
+            use futures::TryStreamExt;
+
+            let dir = tempfile::tempdir().unwrap();
+            let key_file = dir.path().join("key");
+            std::fs::write(&key_file, format!("{VALID_KEY_B64}\n")).unwrap();
+            let config = {
+                let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+                wipe_env();
+                set("OXICLOUD_STORAGE_PATH", dir.path().to_str().unwrap());
+                set(
+                    "OXICLOUD_STORAGE_ENCRYPTION_KEY_FILE",
+                    key_file.to_str().unwrap(),
+                );
+                let config = AppConfig::from_env();
+                wipe_env();
+                config
+            };
+            assert_eq!(config.storage_entries.len(), 1, "key file was ignored");
+            assert!(config.storage_entries[0].is_encrypted());
+
+            let plain = LocalBlobBackend::new(dir.path());
+            plain.initialize().await.unwrap();
+            let fixed = build_entry_backend_typed(&config.storage_entries[0], &config.storage_path);
+
+            // Around the 28-byte AEAD minimum, and across the crypto offload threshold.
+            for len in [0usize, 10, 100, 1024 * 1024] {
+                let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+                let hash = blake3::hash(&data).to_hex().to_string();
+                plain
+                    .put_blob_from_bytes(&hash, data.clone().into())
+                    .await
+                    .unwrap();
+
+                let full: Vec<bytes::Bytes> = fixed
+                    .get_blob_stream(&hash)
+                    .await
+                    .unwrap()
+                    .try_collect()
+                    .await
+                    .unwrap();
+                assert_eq!(full.concat(), data, "full read, {len} bytes");
+                let (from, to) = (len / 3, len / 2);
+                let part: Vec<bytes::Bytes> = fixed
+                    .get_blob_range_stream(&hash, from as u64, Some(to as u64))
+                    .await
+                    .unwrap()
+                    .try_collect()
+                    .await
+                    .unwrap();
+                assert_eq!(part.concat(), data[from..to], "ranged read, {len} bytes");
+
+                // What backend_rotate does to a blob: afterwards it is encrypted.
+                let (bytes, format) = fixed.read_and_classify(&hash).await.unwrap();
+                assert_eq!(format, BlobFormat::Legacy);
+                fixed
+                    .put_blob_from_bytes_replace(&hash, bytes)
+                    .await
+                    .unwrap();
+                let (bytes, format) = fixed.read_and_classify(&hash).await.unwrap();
+                assert_eq!(format, fixed.head_format());
+                assert_eq!(bytes, data);
+            }
         }
 
         #[test]
@@ -7244,6 +7322,28 @@ mod tests {
             assert!(err.contains("OXICLOUD_STORAGE_ENTRIES"), "err was: {err}");
             assert!(err.contains("OXICLOUD_STORAGE_BACKEND"), "err was: {err}");
             assert!(err.contains("OXICLOUD_S3_BUCKET"), "err was: {err}");
+        }
+
+        // The `_FILE` form of a legacy secret slipped past this conflict check.
+        #[test]
+        fn entries_plus_legacy_file_var_fails_and_names_it() {
+            let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+            for var in [
+                "OXICLOUD_S3_ACCESS_KEY_FILE",
+                "OXICLOUD_S3_SECRET_KEY_FILE",
+                "OXICLOUD_AZURE_ACCOUNT_KEY_FILE",
+                "OXICLOUD_AZURE_SAS_TOKEN_FILE",
+                "OXICLOUD_STORAGE_ENCRYPTION_KEY_FILE",
+            ] {
+                wipe_env();
+                set("OXICLOUD_STORAGE_ENTRIES", "local_main");
+                set("OXICLOUD_STORAGE_local_main_BACKEND", "local");
+                set(var, "/run/secrets/x");
+                let result = parse_storage_entries();
+                unsafe { env::remove_var(var) };
+                let err = result.expect_err(var);
+                assert!(err.contains(var), "err was: {err}");
+            }
         }
 
         // ── Name validation
