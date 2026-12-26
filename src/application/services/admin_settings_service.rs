@@ -270,6 +270,15 @@ impl AdminSettingsService {
                 ),
             ));
         }
+        // Without both nothing is reloaded: the old provider and its group rules
+        // stayed in force after a 200.
+        if dto.enabled && (dto.issuer_url.trim().is_empty() || dto.client_id.trim().is_empty()) {
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "OidcSettings",
+                "OIDC needs an issuer URL and a client ID to be enabled",
+            ));
+        }
         // Neither URL is part of the DTO; switching OIDC off stays possible.
         if dto.enabled {
             self.load_effective_oidc_config()
