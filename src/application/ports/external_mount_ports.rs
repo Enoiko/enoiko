@@ -130,17 +130,22 @@ pub trait ExternalMountProvider: Send + Sync + 'static {
         body: MountByteStream<'_>,
     ) -> Result<MountStat, DomainError>;
 
-    /// Rename an entry in place (same parent). Returns the renamed entry's stat.
+    /// Rename an entry in place (same parent). Returns the renamed entry's
+    /// stat; an existing `new_name` is `AlreadyExists`.
     async fn rename(&self, node_id: &NodeId, new_name: &str) -> Result<MountStat, DomainError>;
 
     /// Delete an entry (recursively for directories). Permanent — no trash.
     async fn delete(&self, node_id: &NodeId) -> Result<(), DomainError>;
 
-    /// Move an entry into `dest_parent`, keeping its name. Returns the new stat.
+    /// Move an entry into `dest_parent` as `new_name`, or under its own name.
+    /// Returns the new stat. An existing destination is `AlreadyExists`;
+    /// `overwrite` replaces it in one step, and only a file by a file.
     async fn move_within(
         &self,
         node_id: &NodeId,
         dest_parent: &NodeId,
+        new_name: Option<&str>,
+        overwrite: bool,
     ) -> Result<MountStat, DomainError>;
 }
 
