@@ -7,7 +7,7 @@
 //! symlink escape by canonicalizing and asserting the result stays under the
 //! bound root.
 
-use std::io::SeekFrom;
+use std::io::{self, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -383,10 +383,13 @@ impl ExternalMountProvider for LocalFsMountProvider {
 
         // Outside the cleanup below: a refused open must not delete anything.
         let (root, path) = (self.host_path.clone(), target.clone());
-        let file = tokio::task::spawn_blocking(move || open_for_write(&root, &path))
-            .await
-            .map_err(|e| DomainError::internal_error("ExternalMount", format!("open task: {e}")))?
-            .map_err(|e| map_io_err(e, name))?;
+        let file = tokio::task::spawn_blocking(move || {
+            let _guard = names_lock();
+            open_for_write(&root, &path)
+        })
+        .await
+        .map_err(|e| DomainError::internal_error("ExternalMount", format!("open task: {e}")))?
+        .map_err(|e| map_io_err(e, name))?;
         let mut file = tokio::fs::File::from_std(file);
 
         // Stream to disk; on ANY error (stream / write / flush) the partial
@@ -427,9 +430,7 @@ impl ExternalMountProvider for LocalFsMountProvider {
             DomainError::operation_not_supported("ExternalMount", "cannot rename mount root")
         })?;
         let to = parent.join(new_name);
-        tokio::fs::rename(&from, &to)
-            .await
-            .map_err(|e| map_io_err(e, new_name))?;
+        blocking(new_name, move || rename_entry(&from, &to, false)).await?;
         // Recompute the node id for the new name (same parent).
         let parent_rel = parent_relpath(node_id.as_str());
         let new_node = Self::child_node_id(parent_rel, new_name);
@@ -457,18 +458,119 @@ impl ExternalMountProvider for LocalFsMountProvider {
         &self,
         node_id: &NodeId,
         dest_parent: &NodeId,
+        new_name: Option<&str>,
+        overwrite: bool,
     ) -> Result<MountStat, DomainError> {
         self.ensure_writable()?;
         let from = self.resolve_mutable(node_id).await?;
-        let name = node_name(node_id.as_str()).to_string();
+        let name = new_name.unwrap_or(node_name(node_id.as_str())).to_string();
+        validate_name(&name)?;
         let dest_dir = self.resolve_parent(dest_parent).await?;
         let to = dest_dir.join(&name);
-        tokio::fs::rename(&from, &to)
-            .await
-            .map_err(|e| map_io_err(e, node_id.as_str()))?;
+        blocking(&name, move || rename_entry(&from, &to, overwrite)).await?;
         let new_node = Self::child_node_id(dest_parent.as_str(), &name);
         self.stat(&new_node).await
     }
+}
+
+/// Run blocking filesystem work, mapping its error for `name`.
+async fn blocking<T: Send + 'static>(
+    name: &str,
+    f: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T, DomainError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| DomainError::internal_error("ExternalMount", format!("fs task: {e}")))?
+        .map_err(|e| map_io_err(e, name))
+}
+
+/// `symlink_metadata`, with "does not exist" as `None`. Any other error stays
+/// an error: a failed lookup is not proof that nothing is there.
+fn lookup(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Held while an upload or a rename takes a name, so that none of our own
+/// requests appears between the check and the rename of another.
+// ponytail: one lock for all mounts, per mount if a slow disk blocks the others.
+fn names_lock() -> std::sync::MutexGuard<'static, ()> {
+    static NAMES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    NAMES.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Rename `from` to `to`; an existing `to` is refused, or with `overwrite`
+/// replaced in one step if both are regular files.
+fn rename_entry(from: &Path, to: &Path, overwrite: bool) -> io::Result<()> {
+    let _guard = names_lock();
+    if let Some(meta) = lookup(to)? {
+        // `a.txt` -> `A.txt` on a case-insensitive filesystem finds itself.
+        let same_entry = !meta.is_symlink() && std::fs::canonicalize(to)? == from;
+        let replace = overwrite && meta.is_file() && std::fs::metadata(from)?.is_file();
+        if same_entry || replace {
+            return std::fs::rename(from, to);
+        }
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    rename_noreplace(from, to)
+}
+
+/// Rename that fails with `AlreadyExists` instead of replacing `to`.
+#[cfg(not(windows))]
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        use rustix::io::Errno;
+        match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+            // Kernel or filesystem (NFS, some FUSE) without the flag.
+            Err(e)
+                if [Errno::NOSYS, Errno::INVAL, Errno::OPNOTSUPP, Errno::NOTSUP].contains(&e) => {}
+            other => return Ok(other?),
+        }
+    }
+    rename_over_placeholder(from, to)
+}
+
+/// `std::fs::rename` always replaces on Windows; without flags the system refuses.
+#[cfg(windows)]
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    }
+    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: both are NUL-terminated and outlive the call.
+    match unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
+/// Take the free name `to` with an empty entry, atomically, then rename over
+/// that. A crash in between leaves an empty `to` and `from` untouched. Another
+/// program that writes INTO the file placeholder between the two calls loses
+/// those bytes; a directory is only replaced while it is empty.
+#[cfg_attr(windows, allow(dead_code))]
+fn rename_over_placeholder(from: &Path, to: &Path) -> io::Result<()> {
+    let is_dir = std::fs::metadata(from)?.is_dir();
+    if is_dir {
+        std::fs::create_dir(to)?;
+    } else {
+        std::fs::File::create_new(to)?;
+    }
+    std::fs::rename(from, to).inspect_err(|_| {
+        if is_dir {
+            let _ = std::fs::remove_dir(to);
+        } else if std::fs::metadata(to).is_ok_and(|m| m.len() == 0) {
+            let _ = std::fs::remove_file(to);
+        }
+    })
 }
 
 /// Open `path` (already resolved, below `root`) for an upload: created or
@@ -925,7 +1027,7 @@ mod tests {
         let p = provider(dir.path());
         assert!(p.rename(&NodeId("".into()), "escaped").await.is_err());
         assert!(
-            p.move_within(&NodeId("".into()), &NodeId("d".into()))
+            p.move_within(&NodeId("".into()), &NodeId("d".into()), None, false)
                 .await
                 .is_err()
         );
@@ -1050,7 +1152,7 @@ mod tests {
         assert_eq!(p.delete(&node).await.unwrap_err().kind, unsupported);
         assert_eq!(p.rename(&node, "x").await.unwrap_err().kind, unsupported);
         assert_eq!(
-            p.move_within(&node, &NodeId("dest".into()))
+            p.move_within(&node, &NodeId("dest".into()), None, false)
                 .await
                 .unwrap_err()
                 .kind,
@@ -1070,6 +1172,145 @@ mod tests {
         assert!(p.rename(&NodeId("a.txt".into()), "..").await.is_err());
     }
 
+    /// The destination used to be deleted before the rename. Under a second
+    /// name (other case, symlink) it was the source itself, gone for good.
+    #[tokio::test]
+    async fn moving_an_entry_onto_another_name_of_itself_keeps_it() {
+        let dir = tempdir().unwrap();
+        let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"DATA").unwrap();
+        let p = provider(dir.path());
+        let root = NodeId("".into());
+        let moved = p
+            .move_within(&NodeId("a.txt".into()), &root, Some("A.txt"), true)
+            .await
+            .unwrap();
+        assert_eq!(moved.node_id.as_str(), "A.txt");
+        assert_eq!(read("A.txt"), b"DATA");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("A.txt", dir.path().join("link")).unwrap();
+            for (from, to) in [("A.txt", "link"), ("link", "A.txt")] {
+                let _ = p
+                    .move_within(&NodeId(from.into()), &root, Some(to), true)
+                    .await;
+                assert_eq!(read("A.txt"), b"DATA", "{from} -> {to}");
+            }
+        }
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Both ways to rename without replacing, the second one directly: CI's
+    /// filesystem has the flag and never gets there.
+    #[test]
+    fn rename_noreplace_never_touches_an_existing_name() {
+        for rename in [rename_noreplace, rename_over_placeholder] {
+            let dir = tempdir().unwrap();
+            let at = |name: &str| dir.path().join(name);
+            std::fs::write(at("a"), b"A").unwrap();
+            std::fs::write(at("file"), b"").unwrap();
+            std::fs::create_dir(at("empty")).unwrap();
+            std::fs::create_dir(at("full")).unwrap();
+            std::fs::write(at("full/x"), b"X").unwrap();
+            for from in ["a", "full"] {
+                for to in ["file", "empty", "full"] {
+                    if from != to {
+                        assert!(rename(&at(from), &at(to)).is_err(), "{from} -> {to}");
+                    }
+                }
+            }
+            assert_eq!(names(dir.path()), ["a", "empty", "file", "full"]);
+            assert_eq!(std::fs::read(at("a")).unwrap(), b"A");
+
+            // Fails after the name was taken: nothing may stay behind.
+            assert!(rename(&at("full"), &at("full/inner")).is_err());
+            assert_eq!(names(&at("full")), ["x"]);
+            assert!(rename(&at("gone"), &at("b")).is_err());
+
+            rename(&at("a"), &at("b")).unwrap();
+            assert_eq!(std::fs::read(at("b")).unwrap(), b"A");
+            assert_eq!(names(dir.path()), ["b", "empty", "file", "full"]);
+        }
+        let dir = tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::create_dir(at("d")).unwrap();
+        std::fs::write(at("d/x"), b"X").unwrap();
+        rename_noreplace(&at("d"), &at("e")).unwrap();
+        // Windows does not rename over a directory, and never needs this way.
+        #[cfg(unix)]
+        rename_over_placeholder(&at("e"), &at("f")).unwrap();
+        let moved = if cfg!(unix) { "f" } else { "e" };
+        assert_eq!(names(dir.path()), [moved]);
+        assert_eq!(names(&at(moved)), ["x"]);
+    }
+
+    #[test]
+    fn two_renames_onto_one_name_keep_both_files() {
+        for rename in [rename_noreplace, rename_over_placeholder] {
+            for _ in 0..50 {
+                let dir = tempdir().unwrap();
+                let at = |name: &str| dir.path().join(name);
+                std::fs::write(at("a"), b"A").unwrap();
+                std::fs::write(at("b"), b"B").unwrap();
+                let start = std::sync::Barrier::new(2);
+                let (start, at) = (&start, &at);
+                let won = std::thread::scope(|s| {
+                    ["a", "b"]
+                        .map(|from| {
+                            s.spawn(move || {
+                                start.wait();
+                                rename(&at(from), &at("c")).is_ok()
+                            })
+                        })
+                        .map(|t| t.join().unwrap())
+                });
+                assert_ne!(won[0], won[1], "exactly one wins");
+                let (winner, loser) = if won[0] { ("a", "b") } else { ("b", "a") };
+                assert_eq!(names(dir.path()), [loser, "c"]);
+                let content = |name| std::fs::read(at(name)).unwrap();
+                assert_eq!(content("c"), winner.to_uppercase().as_bytes());
+                assert_eq!(content(loser), loser.to_uppercase().as_bytes());
+            }
+        }
+    }
+
+    /// Move and rename are one step: going through `sub/a.txt` would hit the
+    /// unrelated file of that name.
+    #[tokio::test]
+    async fn move_replaces_only_the_named_file_and_only_with_overwrite() {
+        let dir = tempdir().unwrap();
+        let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap();
+        std::fs::create_dir_all(dir.path().join("sub/dir")).unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"AAAA").unwrap();
+        std::fs::write(dir.path().join("sub/a.txt"), b"OTHER").unwrap();
+        std::fs::write(dir.path().join("sub/b.txt"), b"OLD").unwrap();
+        let p = provider(dir.path());
+        let (node, sub) = (NodeId("a.txt".into()), NodeId("sub".into()));
+        for (name, overwrite) in [("b.txt", false), ("dir", true)] {
+            let err = p
+                .move_within(&node, &sub, Some(name), overwrite)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, crate::domain::errors::ErrorKind::AlreadyExists);
+        }
+        assert_eq!(read("sub/b.txt"), b"OLD");
+        p.move_within(&node, &sub, Some("b.txt"), true)
+            .await
+            .unwrap();
+        assert_eq!(read("sub/b.txt"), b"AAAA");
+        assert_eq!(read("sub/a.txt"), b"OTHER");
+        assert!(!dir.path().join("a.txt").exists());
+    }
+
     #[tokio::test]
     async fn move_within_relocates_into_subdir() {
         let dir = tempdir().unwrap();
@@ -1077,7 +1318,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("dest")).unwrap();
         let p = provider(dir.path());
         let s = p
-            .move_within(&NodeId("a.txt".into()), &NodeId("dest".into()))
+            .move_within(&NodeId("a.txt".into()), &NodeId("dest".into()), None, false)
             .await
             .unwrap();
         assert_eq!(s.node_id.as_str(), "dest/a.txt");
@@ -1091,7 +1332,12 @@ mod tests {
         std::fs::write(dir.path().join("a.txt"), b"x").unwrap();
         let p = provider(dir.path());
         let err = p
-            .move_within(&NodeId("a.txt".into()), &NodeId("ghost".into()))
+            .move_within(
+                &NodeId("a.txt".into()),
+                &NodeId("ghost".into()),
+                None,
+                false,
+            )
             .await
             .unwrap_err();
         assert_eq!(err.kind, crate::domain::errors::ErrorKind::NotFound);
@@ -1179,16 +1425,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rename_onto_existing_sibling() {
-        // POSIX rename replaces an existing file at the destination.
+    async fn rename_onto_existing_sibling_conflicts() {
+        // POSIX rename would silently replace the sibling.
         let dir = tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), b"aaa").unwrap();
         std::fs::write(dir.path().join("b.txt"), b"b").unwrap();
         let p = provider(dir.path());
-        let r = p.rename(&NodeId("a.txt".into()), "b.txt").await.unwrap();
-        assert_eq!(r.node_id.as_str(), "b.txt");
-        assert_eq!(r.size, 3);
-        assert!(!dir.path().join("a.txt").exists());
+        let err = p
+            .rename(&NodeId("a.txt".into()), "b.txt")
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, crate::domain::errors::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), b"aaa");
+        assert_eq!(std::fs::read(dir.path().join("b.txt")).unwrap(), b"b");
     }
 
     #[tokio::test]
@@ -1198,7 +1447,7 @@ mod tests {
         let p = provider(dir.path());
         // Moving "d" into "d/inner" is a cycle; the OS refuses it.
         assert!(
-            p.move_within(&NodeId("d".into()), &NodeId("d/inner".into()))
+            p.move_within(&NodeId("d".into()), &NodeId("d/inner".into()), None, false)
                 .await
                 .is_err()
         );
@@ -1243,7 +1492,7 @@ mod tests {
         assert!(p.rename(&NodeId("a.txt".into()), "b.txt").await.is_err());
         assert!(p.delete(&NodeId("a.txt".into())).await.is_err());
         assert!(
-            p.move_within(&NodeId("a.txt".into()), &NodeId("dest".into()))
+            p.move_within(&NodeId("a.txt".into()), &NodeId("dest".into()), None, false)
                 .await
                 .is_err()
         );

@@ -33,7 +33,7 @@ use crate::application::ports::storage_ports::StorageUsagePort;
 use crate::application::services::file_retrieval_service::FileRetrievalService;
 use crate::application::services::file_upload_service::FileUploadService;
 use crate::application::services::folder_service::FolderService;
-use crate::application::services::overwrite_service::{Destination, Replaced};
+use crate::application::services::overwrite_service::{Destination, Node, Replaced};
 use crate::common::di::AppState;
 use crate::domain::repositories::drive_repository::DriveRepository;
 use crate::domain::services::authorization::{Permission, Resource, Subject};
@@ -1433,6 +1433,20 @@ async fn resolve_or_legacy(
         return Some(ResolvedResource::File(file));
     }
     None
+}
+
+/// Whether a MOVE/COPY destination is taken.
+async fn destination_exists(state: &Arc<AppState>, path: &str, drive_id: Uuid) -> bool {
+    // The resolver only knows database rows, not what is inside a mount.
+    if let Some(resolver) = &state.path_resolver
+        && state.mount_router.find_path(drive_id, path).is_none()
+    {
+        return resolver
+            .exists_in_drive(path, drive_id)
+            .await
+            .unwrap_or(false);
+    }
+    resolve_or_legacy(state, path, drive_id).await.is_some()
 }
 
 /// Serve a GET for a file that lives inside an external mount: the bytes
@@ -3000,7 +3014,6 @@ async fn handle_move(
         return Ok(resp);
     }
 
-    let file_retrieval_service = &state.applications.file_retrieval_service;
     let folder_service = &state.applications.folder_service;
 
     // Resolve the source BEFORE the destination is touched: a missing
@@ -3010,21 +3023,7 @@ async fn handle_move(
         .ok_or_else(|| AppError::not_found(format!("Resource not found: {}", source_path)))?;
 
     // Probe destination existence for Overwrite semantics and 201 vs 204.
-    let dest_existed = if let Some(resolver) = &state.path_resolver {
-        resolver
-            .exists_in_drive(&destination_path, dst_drive_id)
-            .await
-            .unwrap_or(false)
-    } else {
-        folder_service
-            .get_folder_by_path(&destination_path, dst_drive_id)
-            .await
-            .is_ok()
-            || file_retrieval_service
-                .get_file_by_path(&destination_path, dst_drive_id)
-                .await
-                .is_ok()
-    };
+    let dest_existed = destination_exists(&state, &destination_path, dst_drive_id).await;
 
     // The replaced resource is only dropped once the operation succeeded (#1015).
     let replaced = if dest_existed {
@@ -3074,19 +3073,19 @@ async fn handle_move(
                 .await
             {
                 Ok(parent) => {
-                    let parent_uuid = Uuid::parse_str(&parent.id).map_err(|_| {
-                        AppError::conflict(format!(
-                            "Destination parent not found: {}",
-                            dest_parent_path
-                        ))
-                    })?;
+                    // A folder inside a mount has no UUID, its rights are the mount's.
+                    let resource = state
+                        .mount_router
+                        .folder_authz_resource(&parent.id)
+                        .ok_or_else(|| {
+                            AppError::conflict(format!(
+                                "Destination parent not found: {}",
+                                dest_parent_path
+                            ))
+                        })?;
                     state
                         .authorization
-                        .require(
-                            Subject::User(user.id),
-                            Permission::Create,
-                            Resource::Folder(parent_uuid),
-                        )
+                        .require(Subject::User(user.id), Permission::Create, resource)
                         .await?;
                     Some(parent.id)
                 }
@@ -3239,7 +3238,6 @@ async fn handle_copy(
         .unwrap_or("infinity");
 
     // Get services from state
-    let file_retrieval_service = &state.applications.file_retrieval_service;
     let folder_service = &state.applications.folder_service;
 
     // Scope already resolved above; keep `path` alias for downstream code
@@ -3248,26 +3246,26 @@ async fn handle_copy(
 
     // Resolve the source BEFORE the destination is touched: a missing
     // source must be a plain 404 with the destination untouched (#906).
-    let resolved = resolve_or_legacy(&state, &source_path, src_drive_id)
+    let source: Node = resolve_or_legacy(&state, &source_path, src_drive_id)
         .await
-        .ok_or_else(|| AppError::not_found(format!("Resource not found: {}", source_path)))?;
+        .ok_or_else(|| AppError::not_found(format!("Resource not found: {}", source_path)))?
+        .into();
+
+    // A copy into a mount would become a database row in front of the file on
+    // disk; an empty folder would replace what is there for good.
+    if state.mount_router.is_mount_id(source.id())
+        || state
+            .mount_router
+            .find_path(dst_drive_id, &destination_path)
+            .is_some()
+    {
+        return Err(AppError::method_not_allowed(
+            "Copying to or from external mounts is not supported",
+        ));
+    }
 
     // Probe destination existence for Overwrite semantics and 201 vs 204.
-    let dest_existed = if let Some(resolver) = &state.path_resolver {
-        resolver
-            .exists_in_drive(&destination_path, dst_drive_id)
-            .await
-            .unwrap_or(false)
-    } else {
-        folder_service
-            .get_folder_by_path(&destination_path, dst_drive_id)
-            .await
-            .is_ok()
-            || file_retrieval_service
-                .get_file_by_path(&destination_path, dst_drive_id)
-                .await
-                .is_ok()
-    };
+    let dest_existed = destination_exists(&state, &destination_path, dst_drive_id).await;
 
     // The replaced resource is only dropped once the operation succeeded (#1015).
     let replaced = if dest_existed {
@@ -3334,7 +3332,7 @@ async fn handle_copy(
         .applications
         .overwrite_service
         .copy_with_perms(
-            resolved.into(),
+            source,
             target_parent_id,
             dest_name.to_string(),
             depth != "0",

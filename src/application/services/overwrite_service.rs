@@ -29,7 +29,7 @@ pub enum Node {
 }
 
 impl Node {
-    fn id(&self) -> &str {
+    pub fn id(&self) -> &str {
         match self {
             Node::File(id) | Node::Folder(id) => id,
         }
@@ -81,11 +81,34 @@ impl OverwriteService {
     ) -> Result<(), DomainError> {
         let this = self.clone();
         run_to_completion(async move {
+            // An old PUT into a mount left a database row there. Such a row must
+            // not replace a file on disk, nor a file on disk the row.
+            if let Some(replaced) = &replaced
+                && is_external_id(source.id()) != is_external_id(replaced.node.id())
+            {
+                return Err(DomainError::operation_not_supported(
+                    "File",
+                    "replacing across the border of an external mount is not supported",
+                ));
+            }
+            // A mount path is no identity: `A.txt` or a symlink can be the source
+            // itself, so nothing may be deleted ahead of the rename.
+            if is_external_id(source.id()) {
+                let parent = match &to {
+                    Destination::SameParent => None,
+                    // A drive's top level is outside every mount.
+                    Destination::Parent(parent) => Some(parent.as_deref().unwrap_or_default()),
+                };
+                return this
+                    .files
+                    .move_mount_entry(source.id(), parent, &name, replaced.is_some(), caller_id)
+                    .await;
+            }
             if replaced.is_some() {
                 this.check_move(&source, &to, caller_id).await?;
             }
             let op = this.do_move(&source, &source_name, to, &name, caller_id);
-            this.replacing(replaced, caller_id, op).await
+            this.replacing(&source, replaced, caller_id, op).await
         })
         .await
     }
@@ -104,11 +127,9 @@ impl OverwriteService {
         let this = self.clone();
         run_to_completion(async move {
             if let Some(replaced) = &replaced {
-                // File contents cannot be copied into a mount; refuse while
-                // the entry there still exists.
-                if is_external_id(replaced.node.id())
-                    && (recursive || matches!(source, Node::File(_)))
-                {
+                // Contents cannot be copied into a mount, and what an empty
+                // folder would replace there has no trash.
+                if is_external_id(replaced.node.id()) {
                     return Err(DomainError::operation_not_supported(
                         "File",
                         "copying onto an external mount is not supported",
@@ -118,7 +139,7 @@ impl OverwriteService {
                     .await?;
             }
             let op = this.do_copy(&source, parent_id, name, recursive, caller_id);
-            this.replacing(replaced, caller_id, op).await
+            this.replacing(&source, replaced, caller_id, op).await
         })
         .await
     }
@@ -266,6 +287,7 @@ impl OverwriteService {
     /// place if it fails.
     async fn replacing(
         &self,
+        source: &Node,
         replaced: Option<Replaced>,
         caller_id: Uuid,
         op: impl Future<Output = Result<(), DomainError>>,
@@ -273,16 +295,13 @@ impl OverwriteService {
         let Some(replaced) = replaced else {
             return op.await;
         };
-        // ponytail: mounts have no trash to hide an entry in, so only the
-        // up-front checks protect it; needs a provider-side atomic replace.
-        if is_external_id(replaced.node.id()) {
-            match &replaced.node {
-                Node::File(id) => self.files.delete_file_with_perms(id, caller_id).await?,
-                Node::Folder(id) => self.folders.delete_folder_with_perms(id, caller_id).await?,
-            }
-            return op.await;
+        // Two spellings of a path (NFD/NFC) can name one row: replacing it with itself deletes it.
+        if source.id() == replaced.node.id() {
+            return Err(DomainError::access_denied(
+                "Overwrite",
+                "Source and destination are the same resource",
+            ));
         }
-
         let aside = match &replaced.node {
             Node::File(id) => Aside::File(self.files.set_aside_with_perms(id, caller_id).await?),
             Node::Folder(id) => {
@@ -333,4 +352,61 @@ async fn run_to_completion(
     tokio::spawn(work.in_current_span())
         .await
         .map_err(|e| DomainError::internal_error("Overwrite", format!("task failed: {e}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::application::services::external_mount_router::MountRouter;
+    use crate::application::services::file_lifecycle_service::FileLifecycleService;
+    use crate::application::services::mount_registry::MountRegistry;
+    use crate::domain::errors::ErrorKind;
+    use crate::infrastructure::repositories::pg::{FileBlobWriteRepository, FolderDbRepository};
+    use crate::infrastructure::services::pg_acl_engine::PgAclEngine;
+
+    fn service() -> OverwriteService {
+        let authz = Arc::new(PgAclEngine::new_stub());
+        OverwriteService::new(
+            Arc::new(FileManagementService::with_trash(
+                Arc::new(FileBlobWriteRepository::new_stub()),
+                None,
+                None,
+                None,
+                None,
+                authz.clone(),
+            )),
+            Arc::new(FolderService::new(
+                Arc::new(FolderDbRepository::new_stub()),
+                authz,
+                Arc::new(FileLifecycleService::new()),
+                Arc::new(MountRouter::new(Arc::new(MountRegistry::empty()))),
+            )),
+        )
+    }
+
+    /// An NFD -> NFC MOVE resolved both ends to one row, set it aside, moved
+    /// nothing and then deleted it. The stub has no database, so any attempt
+    /// to touch the row surfaces as another error kind.
+    #[tokio::test]
+    async fn replacing_a_resource_with_itself_is_refused_before_it_is_touched() {
+        let id = Uuid::new_v4().to_string();
+        for node in [Node::File(id.clone()), Node::Folder(id)] {
+            let ran = AtomicBool::new(false);
+            let replaced = Replaced {
+                node: node.clone(),
+                keep_file_in_trash: false,
+            };
+            let err = service()
+                .replacing(&node, Some(replaced), Uuid::new_v4(), async {
+                    ran.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+                .expect_err("same resource must be refused");
+            assert_eq!(err.kind, ErrorKind::AccessDenied, "{node:?}: {err}");
+            assert!(!ran.load(Ordering::SeqCst));
+        }
+    }
 }
