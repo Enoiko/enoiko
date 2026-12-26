@@ -1538,6 +1538,7 @@
       },
       "tab": "Sessions"
     },
+    "settings_saved_not_reloaded": "Settings saved, but loading them again failed. The form may not show what is in effect.",
     "settings_saved_ok": "Settings saved.",
     "smtp": "Email (SMTP)",
     "smtp_fail": "Send failed.",
