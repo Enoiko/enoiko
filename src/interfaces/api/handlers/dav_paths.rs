@@ -672,8 +672,17 @@ mod failed_lookup_tests {
         let put = f.native(&f.state, "PUT", "e%CC%80", once, "x").await;
         assert_eq!((put.as_u16(), f.rows().await), (412, before.clone()));
         let put = f.nc(&f.state, "PUT", "e\u{300}", once, "x").await;
-        assert_eq!((put.as_u16(), f.rows().await), (412, before.clone()));
-        // The lock holds for both spellings.
+        assert_eq!((put.as_u16(), f.rows().await), (412, before));
+        f.done().await;
+    }
+
+    /// The lock was kept under the spelling of the request, so a PUT with the
+    /// other one overwrote the locked file.
+    #[tokio::test]
+    async fn a_lock_holds_for_both_spellings() {
+        let f = Fixture::new("lookup_lock").await;
+        assert_eq!(f.native(&f.state, "PUT", "%C3%A8", &[], "e").await, 201);
+        let before = f.rows().await;
         assert_eq!(f.native(&f.state, "LOCK", "e%CC%80", &[], LOCK).await, 200);
         for name in ["%C3%A8", "e%CC%80"] {
             assert_eq!(
