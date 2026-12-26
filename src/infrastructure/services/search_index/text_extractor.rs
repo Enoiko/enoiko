@@ -119,8 +119,9 @@ fn extract_pdf(bytes: &[u8], max_text_bytes: usize) -> Result<String, String> {
     }
 }
 
-/// Most a document may decompress to, over all its entries. Enforced on what is
-/// read, because the declared entry size is the uploader's claim.
+/// Most a document may decompress to, over all its entries, plus the compressed
+/// bytes read for it. Enforced on what is read, because the declared entry size
+/// is the uploader's claim.
 const MAX_UNZIPPED_BYTES: u64 = 64 * 1024 * 1024;
 
 enum ZipSource {
@@ -186,9 +187,11 @@ fn extract_zipped_xml_inner(
             // Tolerated: e.g. an xlsx with no shared strings table.
             continue;
         };
+        let compressed = file.compressed_size();
         let mut limited = file.take(unzip_budget);
         let read = collect_xml_text(BufReader::new(&mut limited), &mut text, max_text_bytes);
-        unzip_budget = limited.limit();
+        // Entries may share compressed data that expands to nothing.
+        unzip_budget = limited.limit().saturating_sub(compressed);
         if unzip_budget == 0 {
             // The cut can fall inside a tag, so `read` says nothing here.
             // Text found before it is still worth indexing.
@@ -301,6 +304,27 @@ mod tests {
         let body = format!("{}one\0two \0", "x ".repeat(5000));
         let text = text_of(extract("a.txt", "text/plain", body.as_bytes(), 64 * 1024));
         assert!(text.ends_with("x one two"), "{text:?}");
+    }
+
+    /// Entries may share their compressed data, so what is read counts too: the
+    /// first slide yields no text and still uses up the limit.
+    #[test]
+    fn compressed_input_counts_against_the_unzip_limit() {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let stored =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (name, content) in [
+            ("ppt/slides/slide1.xml", "<a></a>".repeat(200)),
+            ("ppt/slides/slide2.xml", "<p>second</p>".to_owned()),
+        ] {
+            writer.start_file(name, stored).unwrap();
+            writer.write_all(content.as_bytes()).unwrap();
+        }
+        let bytes = writer.finish().unwrap().into_inner();
+
+        let read = |limit| extract_zipped_xml_inner(&bytes, ZipSource::Slides, 1024, limit);
+        assert_eq!(read(4000).unwrap(), "second");
+        assert!(read(2000).is_err(), "{:?}", read(2000));
     }
 
     #[test]
