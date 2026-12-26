@@ -5,7 +5,7 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::application::services::search_service::SearchService;
-use crate::domain::repositories::drive_repository::DriveRepository;
+use crate::domain::repositories::drive_repository::{DriveRepository, DriveRepositoryError};
 use crate::domain::repositories::folder_repository::FolderRepository;
 use crate::domain::services::authorization::{Permission, Resource, Role, Subject};
 use crate::infrastructure::repositories::pg::DrivePgRepository;
@@ -235,7 +235,10 @@ impl ShareService {
                 Ok(DrivePolicies::default())
             }
         };
-        let policies = policies.map_err(|e| ShareServiceError::Repository(e.to_string()))?;
+        let policies = policies.map_err(|e| match e {
+            DriveRepositoryError::NotFound(id) => ShareServiceError::ItemNotFound(id),
+            e => ShareServiceError::Repository(e.to_string()),
+        })?;
         Ok((
             policies,
             PublicLinkGateContext {
@@ -575,7 +578,12 @@ impl ShareUseCase for ShareService {
                 }
             }
             for target in targets {
-                let (policies, gate_ctx) = self.link_policies(requester_id, target).await?;
+                let (policies, gate_ctx) = match self.link_policies(requester_id, target).await {
+                    Ok(found) => found,
+                    // The item is gone, so nothing there needs protection.
+                    Err(e) if e.kind == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
                 if clears_password {
                     policies.refuse_passwordless_link(gate_ctx, false)?;
                 }
