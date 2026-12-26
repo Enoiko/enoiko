@@ -84,14 +84,47 @@ WARN OXICLOUD_SERVER_PROT is set but not recognised; it has no effect. Did you m
 It is a typo, or a setting that was renamed or removed. `<NAME>_FILE` is known when
 `<NAME>` is. The value is never logged.
 
-The same goes for `OXICLOUD_STORAGE_<name>_*` when `<name>` is not in
-`OXICLOUD_STORAGE_ENTRIES`. Take this one seriously: if the name in an
-`ENCRYPTION_KEY` is wrong, the storage is not encrypted. An entry that you took off
-the list on purpose is reported too, until its variables are removed as well.
-
 On Kubernetes, a Service whose name starts with `oxicloud` can cause this warning:
 the cluster puts variables such as `OXICLOUD_PORT` into every pod of the namespace.
 `enableServiceLinks: false` in the pod spec stops that.
+
+### Unused storage entries
+
+`OXICLOUD_STORAGE_<name>_*` has no effect either when `<name>` is not in
+`OXICLOUD_STORAGE_ENTRIES`: the name has a typo, the list is missing, or you took the
+entry off the list. If you do not need the entry, remove its variables.
+
+::: danger
+On a server that already has files, do not just add the entry to the list or correct
+the name in a `ROOT_DIR`, `S3_BUCKET` or `AZURE_CONTAINER`. The server then starts with
+another storage and does not move the files. They are still listed, but opening them
+fails, and uploading the same file again does not repair it. If this happened, undo the
+change and restart: the old files are back. Files uploaded in between are in the other
+storage.
+:::
+
+To start using another storage, let the server move the files:
+
+1. Put the storage that is in use **first** in the list. Without a list the server uses
+   `OXICLOUD_STORAGE_PATH`, and an entry with only `BACKEND=local` is that storage. If you
+   use the deprecated flat variables such as `OXICLOUD_S3_BUCKET`, move their values into
+   that first entry.
+2. Put the new entry after it and restart.
+3. Click **Migrate & activate** on the new entry in the **Storage** tab of the admin
+   panel. See [Migrating between backends](../guide/backend-storage.md#migrating-between-backends).
+
+```bash
+OXICLOUD_STORAGE_ENTRIES=current,new_disk
+OXICLOUD_STORAGE_current_BACKEND=local
+OXICLOUD_STORAGE_new_disk_BACKEND=local
+OXICLOUD_STORAGE_new_disk_ROOT_DIR=/srv/new
+```
+
+**An `ENCRYPTION_KEY` with a wrong name is not used, the files are stored unencrypted.**
+Once the name is right, new files are encrypted. The files that are already there stay
+readable and stay unencrypted until you click **Rotate encryption key** in the
+**Storage** tab. See
+[Encrypting a backend that started unencrypted](../guide/backend-storage.md#encrypting-a-backend-that-started-unencrypted).
 
 ## Server
 
