@@ -16,6 +16,9 @@ membership and roles:
 WebDAV `sync-collection` is not supported inside a mount: the server answers `403`
 with `DAV:supported-report`. Clients have to list the folders with `PROPFIND`.
 
+An upload in the web interface or over the REST API never replaces a file of the
+mount: if the name is taken, it is refused. Delete or rename the old file first.
+
 Removing a mount deletes only its Enoiko mount-root and configuration. It does
 not delete the provider's root directory. If files were stored in Enoiko itself
 below the mount, which the mount hid, the folder stays as a normal folder that
