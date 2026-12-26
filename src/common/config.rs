@@ -2211,7 +2211,10 @@ mod oidc_groups_config_tests {
     #[test]
     fn env_sets_groups_claim_and_allowed_groups() {
         const VARS: [&str; 2] = ["OXICLOUD_OIDC_GROUPS_CLAIM", "OXICLOUD_OIDC_ALLOWED_GROUPS"];
-        // SAFETY: only this test touches these two keys.
+        let _g = super::ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // SAFETY: ENV_TEST_LOCK serialises every test touching these keys.
         unsafe {
             std::env::set_var(VARS[0], "realm_access.roles");
             std::env::set_var(VARS[1], "staff, admins");
@@ -7869,10 +7872,8 @@ mod db_connection_string_env_fallback_tests {
     //! `integration_tests`) and `just test` still cover them, and no
     //! other test in that build reads `DATABASE_URL`.
     use super::AppConfig;
+    use crate::common::config::ENV_TEST_LOCK as ENV_GUARD;
     use std::env;
-    use std::sync::Mutex;
-
-    static ENV_GUARD: Mutex<()> = Mutex::new(());
 
     const PRIMARY_KEY: &str = "OXICLOUD_DB_CONNECTION_STRING";
     const FALLBACK_KEY: &str = "DATABASE_URL";
