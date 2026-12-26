@@ -1291,13 +1291,8 @@ async fn handle_mkcol(
     // walks ancestors one MKCOL at a time anyway, so dropping the
     // auto-create doesn't break real clients.
 
-    if found(
-        folder_service
-            .get_folder_by_path(&internal_path, chroot.drive_id)
-            .await,
-    )?
-    .is_some()
-    {
+    let (_, existing) = find_create_target(&state, internal_path, chroot.drive_id).await?;
+    if existing.is_some() {
         return Ok(Response::builder()
             .status(StatusCode::METHOD_NOT_ALLOWED)
             .body(Body::empty())
