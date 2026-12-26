@@ -2538,6 +2538,7 @@ mod range_reply_tests {
         assert_eq!(fault.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let outage = reply(Err(DomainError::transient_backend("Blob", "stale mount")));
         assert_eq!(outage.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // Deleted on the mount; missing content of a stored file is a 500.
         let gone = reply(Err(DomainError::not_found("File", "x")));
         assert_eq!(gone.status(), StatusCode::NOT_FOUND);
     }

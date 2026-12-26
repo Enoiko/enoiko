@@ -106,7 +106,7 @@ use crate::application::dtos::display_helpers::category_orders_for_filter;
 use crate::application::dtos::geo_dto::{GeoBounds, GeoCluster};
 use crate::application::dtos::search_dto::{SearchCriteriaDto, SearchOrderBy};
 use crate::application::ports::storage_ports::FileReadPort;
-use crate::common::errors::DomainError;
+use crate::common::errors::{DomainError, ErrorKind};
 use crate::domain::entities::file::File;
 use crate::domain::services::path_service::StoragePath;
 use crate::infrastructure::services::blob_handler::BlobHandler;
@@ -272,6 +272,15 @@ pub struct FileBlobReadRepository {
     /// update (or 500'd once the old blob was garbage-collected), and
     /// every read refreshed the TTI, extending the window indefinitely.
     hash_cache: Cache<String, String>,
+}
+
+/// The file row was found and names this content, so missing content is lost
+/// data: a 404 would tell a sync client that the file was deleted.
+fn content_read_error(err: DomainError) -> DomainError {
+    if err.kind == ErrorKind::NotFound {
+        return DomainError::internal_error("Blob", format!("file content is missing: {err}"));
+    }
+    err
 }
 
 impl FileBlobReadRepository {
@@ -1112,8 +1121,8 @@ impl FileReadPort for FileBlobReadRepository {
         // True streaming: reads the blob file in 64 KB chunks.
         // Memory usage is ~64 KB regardless of file size.
         let blob_hash = self.resolve_blob_hash(id).await?;
-        let stream = self.dedup.read_blob_stream(&blob_hash).await?;
-        Ok(Box::new(stream))
+        let stream = self.dedup.read_blob_stream(&blob_hash).await;
+        Ok(Box::new(stream.map_err(content_read_error)?))
     }
 
     async fn get_file_range_stream(
@@ -1128,8 +1137,8 @@ impl FileReadPort for FileBlobReadRepository {
         let stream = self
             .dedup
             .read_blob_range_stream(&blob_hash, start, end)
-            .await?;
-        Ok(Box::new(stream))
+            .await;
+        Ok(Box::new(stream.map_err(content_read_error)?))
     }
 
     async fn get_file_path(&self, id: &str) -> Result<StoragePath, DomainError> {
@@ -1957,5 +1966,28 @@ mod tests {
             h.join()
                 .expect("Thread must not panic — no poison possible with moka");
         }
+    }
+}
+
+#[cfg(test)]
+mod missing_content_tests {
+    use super::*;
+
+    /// Every door answered 404 for a file whose content was missing, and a sync
+    /// client may delete its own copy on that.
+    #[tokio::test]
+    async fn missing_content_is_not_a_missing_file() {
+        let repo = FileBlobReadRepository::new_stub();
+        let hash = "a1".repeat(32);
+        repo.hash_cache.insert("f".into(), hash.clone());
+        repo.dedup
+            .cache_manifest_for_test(&hash, &"ee".repeat(32), 21)
+            .await;
+        let full = repo.get_file_stream("f").await.err().unwrap();
+        assert_eq!(full.kind, ErrorKind::InternalError);
+        let range = repo.get_file_range_stream("f", 0, Some(5)).await;
+        assert_eq!(range.err().unwrap().kind, ErrorKind::InternalError);
+        let outage = content_read_error(DomainError::transient_backend("Blob", "x"));
+        assert!(outage.is_transient());
     }
 }

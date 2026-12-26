@@ -65,11 +65,11 @@ fn blob_not_found() -> axum::response::Response {
         .into_response()
 }
 
-/// An absent blob looks like one the caller does not own; a failed read is
-/// neither and keeps its own status.
+/// The caller owns a file with this content, so its absence is lost data, not
+/// a 404; `blob_not_found` is only for a blob the caller does not own.
 fn blob_read_error(err: DomainError) -> axum::response::Response {
     if err.kind == ErrorKind::NotFound {
-        return blob_not_found();
+        return AppError::internal_error("Failed to read file content").into_response();
     }
     AppError::from(err).into_response()
 }
@@ -799,16 +799,11 @@ mod tests {
         assert_eq!(read.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
-    /// Absent content must stay byte-identical to the not-owned answer.
+    /// The caller owns a file with this content: missing means lost, not absent.
     #[tokio::test]
-    async fn absent_blob_answers_like_a_blob_not_owned() {
-        let absent = read_with_chunk(&"ee".repeat(32)).await;
-        assert_eq!(absent.status(), StatusCode::NOT_FOUND);
-        let body = |r: axum::response::Response| axum::body::to_bytes(r.into_body(), 1024);
-        assert_eq!(
-            body(absent).await.unwrap(),
-            body(blob_not_found()).await.unwrap()
-        );
+    async fn missing_content_of_an_owned_blob_is_not_404() {
+        let missing = read_with_chunk(&"ee".repeat(32)).await;
+        assert_eq!(missing.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     /// Verify that the hash-on-write pattern produces the same BLAKE3 hash
