@@ -16,6 +16,7 @@ use crate::domain::entities::folder::Folder;
 use crate::domain::entities::trashed_item::{TrashedItem, TrashedItemType};
 use crate::domain::repositories::folder_repository::FolderRepository;
 use crate::domain::repositories::trash_repository::TrashRepository;
+use crate::domain::services::name_conflict::ConflictPolicy;
 use crate::domain::services::path_service::StoragePath;
 
 /// Test-only service that mirrors `TrashService` logic but accepts generic repos,
@@ -185,7 +186,12 @@ where
         }
     }
 
-    async fn restore_item(&self, trash_id: &str, user_id: Uuid) -> Result<()> {
+    async fn restore_item(
+        &self,
+        trash_id: &str,
+        user_id: Uuid,
+        _on_conflict: ConflictPolicy,
+    ) -> Result<()> {
         let trash_uuid = Uuid::parse_str(trash_id)
             .map_err(|e| DomainError::validation_error(format!("Invalid trash ID: {}", e)))?;
 
@@ -1012,7 +1018,9 @@ mod tests {
         let trash_id = trash_items[0].id().to_string();
 
         // Act
-        let result = service.restore_item(&trash_id, user_uuid).await;
+        let result = service
+            .restore_item(&trash_id, user_uuid, ConflictPolicy::Fail)
+            .await;
 
         // Assert
         assert!(

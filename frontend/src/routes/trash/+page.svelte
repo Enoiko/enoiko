@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { ApiError } from '$lib/api/client';
 	import { errorToast } from '$lib/utils/errors';
 	import { SvelteMap } from 'svelte/reactivity';
 	import { primeContextPage } from '$lib/utils/listContext';
@@ -25,6 +26,7 @@
 	} from '$lib/components/ResourceList.svelte';
 	import type { TrashOrderBy } from '$lib/api/generated/openapi/types.gen';
 	import { t } from '$lib/i18n/index.svelte';
+	import { confirmDialog } from '$lib/stores/dialogs.svelte';
 	import { drives as drivesStore } from '$lib/stores/drives.svelte';
 	import { ui } from '$lib/stores/ui.svelte';
 
@@ -159,7 +161,22 @@
 
 	async function restore(item: FileItem | FolderItem) {
 		try {
-			await restoreTrashItem(item.id);
+			try {
+				await restoreTrashItem(item.id);
+			} catch (e) {
+				if (!(e instanceof ApiError && e.errorType === 'AlreadyExists')) throw e;
+				const keepBoth = await confirmDialog({
+					title: t('trash.name_taken_title', 'This name is already taken'),
+					message: t(
+						'trash.name_taken_message',
+						{ name: item.name },
+						'"{{name}}" already exists at the original location. Restore this one next to it, with a number added to its name?'
+					),
+					confirmText: t('trash.keep_both', 'Keep both')
+				});
+				if (!keepBoth) return;
+				await restoreTrashItem(item.id, 'rename');
+			}
 			ui.notify(t('trash.restored', 'Restored'), 'success');
 			await reloadFromTop();
 		} catch (e) {

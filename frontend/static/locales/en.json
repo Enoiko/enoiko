@@ -934,6 +934,9 @@
     "delete": "Delete permanently",
     "empty_action": "Empty trash",
     "restored": "Restored",
+    "name_taken_title": "This name is already taken",
+    "name_taken_message": "\"{{name}}\" already exists at the original location. Restore this one next to it, with a number added to its name?",
+    "keep_both": "Keep both",
     "expires_at": "Expires at",
     "empty_drive_title": "Empty drive trash"
   },
