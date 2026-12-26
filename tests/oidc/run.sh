@@ -205,6 +205,7 @@ hurl --variables-file "$OIDC_DIR/test.env" \
      "$OIDC_DIR/password_login_coaching.hurl" \
      "$OIDC_DIR/auto_link_unverified_local.hurl" \
      "$OIDC_DIR/link_unlink.hurl" \
-     "$OIDC_DIR/avatar_idp_picture_absent.hurl"
+     "$OIDC_DIR/avatar_idp_picture_absent.hurl" \
+     "$OIDC_DIR/role_sync_outage.hurl"
 
 log "OIDC tests passed."
