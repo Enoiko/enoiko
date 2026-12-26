@@ -193,6 +193,8 @@ Hexagonal / Clean Architecture with four layers. Dependencies point inward only.
 
 - **Feature flags**: Major features (trash, search, file sharing, WebDAV, CalDAV/CardDAV, NextCloud, photos, music, external mounts, …) are toggled via `OXICLOUD_ENABLE_*` env vars in `FeaturesConfig`.
 
+- **Reading settings**: read an `OXICLOUD_*` variable with `config::var` and ask "is it set" with `config::is_set`, never with `env::var`. Both honour `<NAME>_FILE`, which an operator may use for every setting. The suffix is reserved: never declare a setting that ends in `_FILE`. Declare every setting in `config_file::KNOWN`. Tests in `config_file.rs` and an assertion in debug builds check this.
+
 - **UUID columns**: All ID columns use native PostgreSQL `UUID` type. SQL queries must use `::uuid` casts when passing string parameters to UUID columns.
 
 ### Database schemas
