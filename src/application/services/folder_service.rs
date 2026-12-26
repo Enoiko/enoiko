@@ -2662,7 +2662,8 @@ mod mount_authz_integration {
                 &ExternalMountPgRepository::new(pool.clone()),
                 &DefaultMountProviderFactory::new(),
             )
-            .await;
+            .await
+            .unwrap();
         let router = Arc::new(MountRouter::new(registry));
         let fs = FolderService::new(
             Arc::new(FolderDbRepository::new(pool.clone())),
@@ -2772,7 +2773,8 @@ mod mount_authz_integration {
                 &ExternalMountPgRepository::new(pool.clone()),
                 &DefaultMountProviderFactory::new(),
             )
-            .await;
+            .await
+            .unwrap();
         let router = Arc::new(MountRouter::new(registry.clone()));
         let cfg = registry.get(&p.mount_folder_id).expect("registered");
 
@@ -2862,7 +2864,8 @@ mod mount_authz_integration {
                 &ExternalMountPgRepository::new(pool.clone()),
                 &DefaultMountProviderFactory::new(),
             )
-            .await;
+            .await
+            .unwrap();
         let router = Arc::new(MountRouter::new(registry));
         let folder_service = FolderService::new(
             Arc::new(FolderDbRepository::new(pool.clone())),
@@ -3012,7 +3015,8 @@ mod mount_authz_integration {
                 &ExternalMountPgRepository::new(pool.clone()),
                 &DefaultMountProviderFactory::new(),
             )
-            .await;
+            .await
+            .unwrap();
         let router = Arc::new(MountRouter::new(registry.clone()));
         let folder_service = FolderService::new(
             Arc::new(FolderDbRepository::new(pool.clone())),
@@ -3204,7 +3208,8 @@ mod mount_authz_integration {
                 &ExternalMountPgRepository::new(pool.clone()),
                 &DefaultMountProviderFactory::new(),
             )
-            .await;
+            .await
+            .unwrap();
         let folder_service = FolderService::new(
             Arc::new(FolderDbRepository::new(pool.clone())),
             acl(&pool),
@@ -3247,7 +3252,8 @@ mod mount_authz_integration {
                 &ExternalMountPgRepository::new(pool.clone()),
                 &DefaultMountProviderFactory::new(),
             )
-            .await;
+            .await
+            .unwrap();
         let cfg = registry.get(&p.mount_folder_id).expect("registered");
 
         let retrieval = FileRetrievalService::new_with_authz_for_test(

@@ -160,9 +160,6 @@ pub async fn create_external_mount(
     .await
     .map_err(|e| AppError::internal_error(format!("create mount row: {e}")))?;
 
-    // Hot-reload so the new mount is live immediately.
-    state.mount_router.registry().reload(&repo, &factory).await;
-
     tracing::info!(
         target: "audit",
         event = "external_mount.config",
@@ -174,6 +171,13 @@ pub async fn create_external_mount(
         reason = "external_mount_admin",
         "👮🏻‍♂️ external mount created",
     );
+
+    // Hot-reload so the new mount is live immediately.
+    state
+        .mount_router
+        .registry()
+        .reload(&repo, &factory)
+        .await?;
 
     // Return the freshly created mount.
     let created = repo
@@ -213,9 +217,6 @@ pub async fn delete_external_mount(
         .await
         .map_err(AppError::from)?;
 
-    let factory = DefaultMountProviderFactory::new();
-    state.mount_router.registry().reload(&repo, &factory).await;
-
     tracing::info!(
         target: "audit",
         event = "external_mount.config",
@@ -225,6 +226,13 @@ pub async fn delete_external_mount(
         reason = "external_mount_admin",
         "👮🏻‍♂️ external mount deleted",
     );
+
+    let factory = DefaultMountProviderFactory::new();
+    state
+        .mount_router
+        .registry()
+        .reload(&repo, &factory)
+        .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }

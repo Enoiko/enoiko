@@ -175,7 +175,9 @@ mod tests {
             mount_path: "Personal/M".to_string(),
         }]);
         let reg = Arc::new(MountRegistry::empty());
-        reg.reload(&repo, &DefaultMountProviderFactory::new()).await;
+        reg.reload(&repo, &DefaultMountProviderFactory::new())
+            .await
+            .unwrap();
         MountRouter::new(reg)
     }
 

@@ -2371,7 +2371,7 @@ impl AppServiceFactory {
             );
             let factory =
                 crate::infrastructure::services::mount_provider_factory::DefaultMountProviderFactory::new();
-            mount_registry.reload(&repo, &factory).await;
+            mount_registry.reload(&repo, &factory).await?;
         }
         let mount_router = Arc::new(
             crate::application::services::external_mount_router::MountRouter::new(mount_registry),
