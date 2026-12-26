@@ -865,6 +865,8 @@ mod tests {
                 "s3_stub",
                 "s3_blackhole",
                 "azurite",
+                "current",
+                "new_disk",
             ];
             assert_eq!(unrecognised(names.into_iter(), &entries), [], "{file}");
         }
@@ -887,7 +889,7 @@ mod tests {
         assert_eq!(vars["OXICLOUD_SERVER_PORT"], "8086");
         assert_eq!(vars["OXICLOUD_STORAGE_local_main_BACKEND"], "local");
         // The entry was once shipped without the list, and had no effect.
-        let entries = [vars["OXICLOUD_STORAGE_ENTRIES"].as_str()];
+        let entries = [vars.get("OXICLOUD_STORAGE_ENTRIES").map_or("", |v| v)];
         assert_eq!(unrecognised(vars.keys().cloned(), &entries), []);
     }
 
