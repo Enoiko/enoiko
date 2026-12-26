@@ -110,7 +110,7 @@ const GRANT_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// useful for smoke tests that toggle the value on the fly.
 fn keepalive_interval() -> Duration {
     Duration::from_secs(
-        std::env::var("OXICLOUD_MESSAGEBUS_KEEPALIVE_SECONDS")
+        crate::common::config::var("OXICLOUD_MESSAGEBUS_KEEPALIVE_SECONDS")
             .ok()
             .and_then(|s| s.parse().ok())
             .filter(|&n: &u64| n > 0)

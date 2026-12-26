@@ -233,7 +233,8 @@ impl ChunkIngestOutcome {
 fn ingest_overlap_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("OXICLOUD_INGEST_OVERLAP").map_or(true, |v| v != "0" && v != "false")
+        crate::common::config::var("OXICLOUD_INGEST_OVERLAP")
+            .map_or(true, |v| v != "0" && v != "false")
     })
 }
 

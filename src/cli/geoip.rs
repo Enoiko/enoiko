@@ -122,7 +122,7 @@ mod tests {
         // `geoip_update_service`, where both callers share them.
         let err = svc::target_path(None)
             .err()
-            .filter(|_| std::env::var("OXICLOUD_GEOIP_DATABASE_PATH").is_err());
+            .filter(|_| crate::common::config::var("OXICLOUD_GEOIP_DATABASE_PATH").is_err());
         if let Some(message) = err {
             assert!(message.contains("--path"), "{message}");
             assert!(
