@@ -34,6 +34,7 @@ use crate::domain::services::authorization::{Permission, Resource, Subject};
 use crate::domain::services::path_service::{normalize_storage_name, normalize_storage_name_owned};
 use crate::infrastructure::services::pg_acl_engine::PgAclEngine;
 use crate::infrastructure::services::wopi_discovery_service::WopiDiscoveryService;
+use crate::interfaces::errors::hidden_read_status;
 use crate::interfaces::middleware::user::{LiveRole, indeterminate_app_error, resolve_live_role};
 use crate::interfaces::upload_ingest;
 
@@ -396,7 +397,7 @@ async fn require_wopi_perm(
     authz
         .require(Subject::User(caller_uuid), perm, Resource::File(file_uuid))
         .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
+        .map_err(|e| hidden_read_status(&e))?;
     Ok((caller_uuid, file_uuid))
 }
 
@@ -505,12 +506,12 @@ async fn check_file_info(
             }
         }
     );
-    if read_gate.is_err() {
-        return StatusCode::NOT_FOUND.into_response();
+    if let Err(e) = read_gate {
+        return hidden_read_status(&e).into_response();
     }
     let file = match file {
         Ok(f) => f,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return hidden_read_status(&e).into_response(),
     };
 
     let can_create_in_parent = if claims.can_write && (is_convert_token || can_write_now) {
@@ -585,18 +586,24 @@ async fn get_file(
         return status.into_response();
     }
 
-    match state
-        .app_state
-        .applications
-        .file_retrieval_service
-        .get_file_stream(&file_id)
-        .await
-    {
+    file_contents_response(
+        state.app_state.applications.file_retrieval_service.as_ref(),
+        &file_id,
+    )
+    .await
+}
+
+async fn file_contents_response<S: FileRetrievalUseCase>(
+    file_retrieval: &S,
+    file_id: &str,
+) -> Response {
+    match file_retrieval.get_file_stream(file_id).await {
         Ok(stream) => {
             let body = axum::body::Body::from_stream(std::pin::Pin::from(stream));
             (StatusCode::OK, body).into_response()
         }
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+        // An editor told 404 may treat the document as deleted.
+        Err(e) => hidden_read_status(&e).into_response(),
     }
 }
 
@@ -682,7 +689,7 @@ async fn put_file(
         .await
     {
         Ok(f) => f,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return hidden_read_status(&e).into_response(),
     };
 
     // Resolved before the ingest: once the blob is stored, only the upload
@@ -997,7 +1004,7 @@ async fn put_relative_file(
         .await
     {
         Ok(f) => f,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return hidden_read_status(&e).into_response(),
     };
 
     let Some(folder_id_str) = file.folder_id.as_deref() else {
@@ -1400,8 +1407,8 @@ async fn authorize_wopi_access<S: FileRetrievalUseCase>(
             Resource::File(file_uuid),
         )
     );
-    read_gate.map_err(|_| StatusCode::NOT_FOUND)?;
-    let file = file.map_err(|_| StatusCode::NOT_FOUND)?;
+    read_gate.map_err(|e| hidden_read_status(&e))?;
+    let file = file.map_err(|e| hidden_read_status(&e))?;
     let has_update = has_update.unwrap_or(false);
 
     // Step 3 — allow explicit view-mode downgrade for Editors, and
@@ -1501,8 +1508,8 @@ async fn resolve_editor_session(
             ),
             file_retrieval.get_file(req.file_id),
         );
-        read_gate.map_err(|_| StatusCode::NOT_FOUND.into_response())?;
-        let file = file.map_err(|_| StatusCode::NOT_FOUND.into_response())?;
+        read_gate.map_err(|e| hidden_read_status(&e).into_response())?;
+        let file = file.map_err(|e| hidden_read_status(&e).into_response())?;
 
         require_create_in_parent_folder(authz, req.caller_id, file.folder_id.as_deref())
             .await
@@ -2046,6 +2053,42 @@ mod origin_of_tests {
             origin_of("http://mock-editor.invalid/edit?"),
             "http://mock-editor.invalid"
         );
+    }
+}
+
+#[cfg(test)]
+mod read_failure_tests {
+    use super::*;
+    use crate::application::services::file_retrieval_service::FileRetrievalService;
+    use crate::infrastructure::repositories::pg::file_blob_read_repository::FileBlobReadRepository;
+
+    const FILE_ID: &str = "6f0c1f0e-5d5b-4c55-9a53-0a5f3c1f7a11";
+
+    /// Every read fails: the stub's database is unreachable.
+    fn failing_retrieval() -> FileRetrievalService {
+        FileRetrievalService::new(Arc::new(FileBlobReadRepository::new_stub()))
+    }
+
+    /// GetFile answered 404 for any read error, so an editor could treat an
+    /// intact document as deleted during a storage outage.
+    #[tokio::test]
+    async fn get_file_read_failure_is_not_404() {
+        let resp = file_contents_response(&failing_retrieval(), FILE_ID).await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// Same flattening one step earlier, in the permission lookup.
+    #[tokio::test]
+    async fn permission_lookup_failure_is_not_404() {
+        let authz = PgAclEngine::new_stub();
+        let caller = uuid::Uuid::new_v4();
+        let gate = require_wopi_perm(&authz, &caller.to_string(), FILE_ID, Permission::Read).await;
+        assert_eq!(gate.unwrap_err(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let open =
+            authorize_wopi_access(&authz, &failing_retrieval(), FILE_ID, caller, "view", false)
+                .await;
+        assert_eq!(open.unwrap_err(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }
 

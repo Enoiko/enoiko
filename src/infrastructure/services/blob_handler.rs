@@ -1526,6 +1526,19 @@ impl BlobHandler {
         }
     }
 
+    /// Seeds a one-chunk manifest so reads reach the backend without a database.
+    #[cfg(test)]
+    pub(crate) async fn cache_manifest_for_test(&self, hash: &str, chunk: &str, size: i64) {
+        let manifest = ChunkManifest {
+            chunk_hashes: vec![chunk.to_owned()],
+            chunk_sizes: vec![size],
+            total_size: size,
+        };
+        self.manifest_cache
+            .insert(hash.to_owned(), Arc::new(manifest))
+            .await;
+    }
+
     /// Initialize the service (delegate to backend + log stats from PG).
     pub async fn initialize(&self) -> Result<(), DomainError> {
         self.backend.initialize().await?;
@@ -2733,7 +2746,11 @@ impl BlobHandler {
     /// expand inline via `storage.caller_group_ids($2)`. Viewers /
     /// commenters are excluded — they can't legitimately upload into
     /// a drive, so they can't claim "already-uploaded" via dedup.
-    pub async fn user_owns_blob_reference(&self, hash: &str, user_id: &str) -> bool {
+    pub async fn user_owns_blob_reference(
+        &self,
+        hash: &str,
+        user_id: &str,
+    ) -> Result<bool, DomainError> {
         sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(
                 SELECT 1
@@ -2757,7 +2774,7 @@ impl BlobHandler {
         .bind(user_id)
         .fetch_one(self.pool.as_ref())
         .await
-        .unwrap_or(false)
+        .map_err(|e| DomainError::internal_error("Blob", format!("ownership lookup failed: {e}")))
     }
 
     /// Batch variant of [`Self::user_owns_blob_reference`]: given candidate

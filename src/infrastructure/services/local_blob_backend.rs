@@ -372,10 +372,7 @@ impl BlobStorageBackend for LocalBlobBackend {
 
             // Idempotent: if blob already exists, just remove the source.
             // Only NotFound means absent; other I/O errors propagate (#918).
-            if fs::try_exists(&blob_path)
-                .await
-                .map_err(DomainError::from)?
-            {
+            if probe_result(&hash, fs::try_exists(&blob_path).await)? {
                 let _ = fs::remove_file(&source_path).await;
                 return Ok(file_size);
             }
@@ -692,9 +689,7 @@ impl BlobStorageBackend for LocalBlobBackend {
             let blob_path = self.blob_path(&hash);
             // `try_exists` maps only NotFound to false; any other I/O error is
             // not proof of absence and must reach the caller (#918).
-            fs::try_exists(&blob_path).await.map_err(|e| {
-                DomainError::internal_error("Blob", format!("Failed to check blob {hash}: {e}"))
-            })
+            probe_result(&hash, fs::try_exists(&blob_path).await)
         })
     }
 
@@ -976,6 +971,12 @@ pub(crate) fn local_io_error(
     }
 }
 
+/// Existence probes classify like reads, or a flaky mount is recorded as a
+/// permanent failure instead of pausing the job.
+fn probe_result(hash: &str, probe: std::io::Result<bool>) -> Result<bool, DomainError> {
+    probe.map_err(|e| local_io_error("Blob", format!("Failed to check blob {hash}"), &e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1116,6 +1117,19 @@ mod tests {
             res.is_err(),
             "non-NotFound I/O error must be Err, got {res:?}"
         );
+    }
+
+    /// The probe reported every error as permanent, so backend_migration
+    /// recorded data loss for a stale mount instead of pausing.
+    #[test]
+    fn existence_probe_keeps_transient_errors_retryable() {
+        use std::io::{Error, ErrorKind as Io};
+
+        let stale = probe_result("ab", Err(Error::from(Io::StaleNetworkFileHandle))).unwrap_err();
+        assert!(stale.is_transient(), "got {:?}", stale.kind);
+        let denied = probe_result("ab", Err(Error::from(Io::PermissionDenied))).unwrap_err();
+        assert_eq!(denied.kind, ErrorKind::InternalError);
+        assert!(!probe_result("ab", Ok(false)).unwrap());
     }
 
     #[tokio::test]
