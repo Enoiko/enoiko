@@ -114,6 +114,7 @@ mod tests {
             authz,
             Arc::new(FileLifecycleService::new()),
             mount_router,
+            None,
         ));
 
         let _batch_service = BatchOperationService::new(

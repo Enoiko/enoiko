@@ -881,6 +881,9 @@ impl AppServiceFactory {
                 // (thumbnails, metadata, …) as a single-file delete.
                 core.file_lifecycle.clone(),
                 mount_router.clone(),
+                // Same trash the file side gets, so folder deletion decides
+                // trash-or-permanent in the service as file deletion does.
+                trash_service.clone(),
             )
             // D5 cross-drive move gate reads policies via the same
             // drive repo every other policy uses. Wired here so
