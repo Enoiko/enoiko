@@ -84,6 +84,11 @@ WARN OXICLOUD_SERVER_PROT is set but not recognised; it has no effect. Did you m
 It is a typo, or a setting that was renamed or removed. `<NAME>_FILE` is known when
 `<NAME>` is. The value is never logged.
 
+The same goes for `OXICLOUD_STORAGE_<name>_*` when `<name>` is not in
+`OXICLOUD_STORAGE_ENTRIES`. Take this one seriously: if the name in an
+`ENCRYPTION_KEY` is wrong, the storage is not encrypted. An entry that you took off
+the list on purpose is reported too, until its variables are removed as well.
+
 On Kubernetes, a Service whose name starts with `oxicloud` can cause this warning:
 the cluster puts variables such as `OXICLOUD_PORT` into every pod of the namespace.
 `enableServiceLinks: false` in the pod spec stops that.
