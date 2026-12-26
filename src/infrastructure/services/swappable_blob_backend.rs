@@ -33,13 +33,12 @@
 //!   current inner is S3, returns `None`, same as any remote backend.
 //!   After a Local→S3 hot-swap, callers stop getting fast-paths;
 //!   they get streaming (correct fallback in every caller).
-//! - `list_blob_hashes` — takes an opaque cursor whose format is
-//!   backend-specific. Swapping mid-enumeration would invalidate the
-//!   cursor. Not currently an issue because enumeration only runs
-//!   inside `backend_consistency` / `blobs_consistency`, which
-//!   snapshot at run start (they clone the Arc into their own local
-//!   `backend` for the whole loop, so a mid-run swap doesn't affect
-//!   them — same in-flight guarantee as any other operation).
+//! - `list_blob_hashes` — one call is one page, and each call goes to
+//!   the backend that is current then. The cursor is a plain hash, so
+//!   after a swap an enumeration would silently continue on the new
+//!   backend. A caller that pages must pin [`SwappableBlobBackend::current`]
+//!   and check it for a swap; cloning the wrapper's `Arc` pins nothing.
+//!   `backend_consistency` does this and fails its run (#49).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
