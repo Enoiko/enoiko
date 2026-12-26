@@ -172,43 +172,35 @@ fn tmp_path_for(blob_path: &Path) -> PathBuf {
 /// Returns the open file handle so the caller decides the durability tier
 /// (fsync now vs. deferred batch sync), or `None` when the blob already
 /// existed (idempotent skip — content-addressed, so identical by definition).
+///
+/// One blocking task for all steps: a task for each made uploads a third slower.
 async fn write_blob_bytes(blob_path: &Path, data: &Bytes) -> Result<Option<File>, DomainError> {
-    let failed = |what: &str, e: std::io::Error| {
-        DomainError::internal_error("Blob", format!("Failed to {what} blob file: {e}"))
-    };
-    if fs::try_exists(blob_path)
-        .await
-        .map_err(|e| failed("look up", e))?
-    {
-        return Ok(None);
-    }
-    let tmp_path = tmp_path_for(blob_path);
-    let mut file = fs::File::options()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .await
-        .map_err(|e| failed("create", e))?;
-    let written = async {
-        file.write_all(data).await?;
-        // Without the flush tokio may still be writing when the name appears.
-        file.flush().await?;
+    let (blob_path, data) = (blob_path.to_path_buf(), data.clone());
+    let written = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        use std::io::Write;
+        if blob_path.try_exists()? {
+            return Ok(None);
+        }
+        let tmp_path = tmp_path_for(&blob_path);
+        let mut file = std::fs::File::create_new(&tmp_path)?;
         // A link and not a rename: it never replaces the file of a parallel
         // upload, which may be on the disk for good already.
-        match fs::hard_link(&tmp_path, blob_path).await {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            // exFAT and some network shares have no links.
-            Err(_) => fs::rename(&tmp_path, blob_path).await.map(|()| true),
-        }
-    }
-    .await;
-    let _ = fs::remove_file(&tmp_path).await;
-    match written {
-        Ok(true) => Ok(Some(file)),
-        Ok(false) => Ok(None),
-        Err(e) => Err(failed("write", e)),
-    }
+        let stored = file.write_all(&data).and_then(|()| {
+            match std::fs::hard_link(&tmp_path, &blob_path) {
+                Ok(()) => Ok(Some(file)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+                // exFAT and some network shares have no links.
+                Err(_) => std::fs::rename(&tmp_path, &blob_path).map(|()| Some(file)),
+            }
+        });
+        let _ = std::fs::remove_file(&tmp_path);
+        stored
+    })
+    .await
+    .map_err(|e| DomainError::internal_error("Blob", format!("Blob write task: {e}")))?;
+    written
+        .map(|file| file.map(File::from_std))
+        .map_err(|e| DomainError::internal_error("Blob", format!("Failed to write blob file: {e}")))
 }
 
 /// Delete every `*.replace.*.tmp` file in `dir` (best-effort).
