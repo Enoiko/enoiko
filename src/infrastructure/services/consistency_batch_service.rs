@@ -220,6 +220,7 @@ impl JobHandler for ConsistencyBatch {
         let mut per_check = serde_json::Map::new();
         let mut ok_count = 0u64;
         let mut err_count = 0u64;
+        let mut not_run_count = 0u64;
 
         // Sequential dispatch. Parallel would give us tail-latency
         // wins but also multiplies DB pressure — the maintenance pool
@@ -231,9 +232,14 @@ impl JobHandler for ConsistencyBatch {
             let child = registry.trigger(name, args).await;
             match &child {
                 Some(JobOutcome::Ok { count, extra }) => {
-                    ok_count += 1;
+                    let outcome = ok_label(extra);
+                    if outcome == "ok" {
+                        ok_count += 1;
+                    } else {
+                        not_run_count += 1;
+                    }
                     let mut entry = json!({
-                        "outcome": "ok",
+                        "outcome": outcome,
                         "count": count,
                     });
                     if !extra.is_null() {
@@ -285,7 +291,37 @@ impl JobHandler for ConsistencyBatch {
                 "skipped_db_only": skipped,
                 "ok": ok_count,
                 "err": err_count,
+                "not_run": not_run_count,
             }),
         )
+    }
+}
+
+/// The scheduler answers `Ok` for a child it did not start, because the write
+/// gate was held or it was already running. Neither is a passed check (#49).
+fn ok_label(extra: &serde_json::Value) -> &'static str {
+    if extra["deferred"] == true {
+        "deferred"
+    } else if extra["skipped"].is_string() {
+        "skipped"
+    } else {
+        "ok"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_check_that_did_not_run_is_not_ok() {
+        let deferred = json!({ "deferred": true, "deferred_reason": "backend_write_locked" });
+        assert_eq!(ok_label(&deferred), "deferred");
+        assert_eq!(
+            ok_label(&json!({ "skipped": "already_running" })),
+            "skipped"
+        );
+        assert_eq!(ok_label(&json!({ "deep": false })), "ok");
+        assert_eq!(ok_label(&serde_json::Value::Null), "ok");
     }
 }

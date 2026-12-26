@@ -403,11 +403,14 @@ Honest list, because each is a decision someone will otherwise rediscover:
   `the_shared_flag_follows_the_per_variant_rule` in the gate's unit tests,
   which asserts it through the `Arc<AtomicBool>` that AuthZ and the
   `X-Server-Status` middleware both read.
-- **`backend_consistency` declares `NO_LOCK` against the rule.** It
-  enumerates and, in deep mode, reads every object, so the rule says
-  `Shared`. It is left as-is because changing it alters when that job
-  runs, which deserves its own change answering one question: can a paged
-  enumeration straddle a cutover?
+- **A `Shared` sweep does not keep a migration out.** Until the acquire side
+  is wired, `backend_consistency` only defers when a migration already holds
+  the gate; one can still cut over while it runs, or while it is paused. So
+  the job records the active entry at start and fails with "run again" when
+  the backend changed under it. A run paused by a version that did not record
+  the entry also fails on resume. With `?storage=<name>` it declares
+  `NO_LOCK` and skips the check, because a cutover does not move a named
+  entry.
 
 ---
 

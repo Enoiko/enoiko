@@ -2085,7 +2085,8 @@ impl AppServiceFactory {
         let _ = Arc::new(
             crate::infrastructure::services::backend_consistency_service::BackendConsistencyCheck::new(
                 maintenance_pool.clone(),
-                core.blob_backend.clone(),
+                core.blob_backend_hot_swap.clone(),
+                core.active_backend_name.clone(),
                 core.config.storage_entries.clone(),
                 self.storage_path.clone(),
             ),
