@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::application::ports::external_mount_ports::{
     ExternalMountProvider, ExternalMountRepositoryPort, MountProviderFactory,
 };
+use crate::domain::errors::DomainError;
 
 /// One configured mount, with its live provider.
 pub struct MountConfig {
@@ -117,22 +118,15 @@ impl MountRegistry {
 
     /// Rebuild the registry from persisted records, constructing each provider
     /// via the factory. A mount whose provider fails to build is skipped (logged)
-    /// rather than failing the whole reload.
+    /// rather than failing the whole reload. When the records cannot be read, the
+    /// old registry stays: an empty one turns every mount into a plain folder
+    /// that takes uploads.
     pub async fn reload(
         &self,
         repo: &dyn ExternalMountRepositoryPort,
         factory: &dyn MountProviderFactory,
-    ) {
-        let records = match repo.list_all().await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::error!(
-                    target: "oxicloud::external_mounts",
-                    "failed to load external mounts: {e}"
-                );
-                return;
-            }
-        };
+    ) -> Result<(), DomainError> {
+        let records = repo.list_all().await?;
 
         let mut by_folder = HashMap::with_capacity(records.len());
         let mut by_path = HashMap::with_capacity(records.len());
@@ -149,6 +143,18 @@ impl MountRegistry {
                     continue;
                 }
             };
+            // The path stays in the log.
+            if let Some(path) = rec.config.get("path").and_then(|p| p.as_str())
+                && !tokio::fs::metadata(path).await.is_ok_and(|m| m.is_dir())
+            {
+                tracing::error!(
+                    target: "oxicloud::external_mounts",
+                    mount_id = %rec.mount_folder_id,
+                    name = %rec.name,
+                    path,
+                    "mount directory is missing, the mount answers 503 until it is back"
+                );
+            }
             // Store the path key without a leading slash so lookups normalize
             // consistently (see `find_mount_for_path`).
             by_path.insert(
@@ -180,6 +186,7 @@ impl MountRegistry {
             target: "oxicloud::external_mounts",
             count, "external mount registry loaded"
         );
+        Ok(())
     }
 }
 
@@ -189,7 +196,6 @@ mod tests {
     use crate::application::ports::external_mount_ports::{
         ExternalMountRecord, ExternalMountRepositoryPort,
     };
-    use crate::domain::errors::DomainError;
     use crate::infrastructure::services::mount_provider_factory::DefaultMountProviderFactory;
     use async_trait::async_trait;
     use std::path::Path;
@@ -243,7 +249,7 @@ mod tests {
         let factory = DefaultMountProviderFactory::new();
 
         let reg = MountRegistry::empty();
-        reg.reload(&repo, &factory).await;
+        reg.reload(&repo, &factory).await.unwrap();
 
         assert!(!reg.is_empty());
         assert!(reg.is_mount_root(&mount_id));
@@ -253,28 +259,57 @@ mod tests {
         assert_eq!(cfg.mount_path, "Personal/Media");
     }
 
+    struct FailingRepo;
+
+    #[async_trait]
+    impl ExternalMountRepositoryPort for FailingRepo {
+        async fn list_all(&self) -> Result<Vec<ExternalMountRecord>, DomainError> {
+            Err(DomainError::database_error("down"))
+        }
+    }
+
+    /// The error was only logged, so the server started with an empty registry
+    /// and every mount folder took uploads into native storage.
     #[tokio::test]
-    async fn reload_skips_mount_whose_provider_fails_to_build() {
+    async fn a_failed_load_is_an_error_and_keeps_the_mounts() {
+        let dir = TempDir::new().unwrap();
         let mount_id = Uuid::new_v4();
-        // Point at a path that doesn't exist → LocalFsMountProvider::new errors.
         let repo = FakeRepo {
-            records: vec![ExternalMountRecord {
-                mount_folder_id: mount_id,
-                kind: "local_fs".to_string(),
-                config: serde_json::json!({ "path": "/nonexistent/path/xyz-123" }),
-                name: "Bad".to_string(),
-                owner_id: Uuid::new_v4(),
-                read_only: false,
-                drive_id: Uuid::new_v4(),
-                mount_path: "Personal/Bad".to_string(),
-            }],
+            records: vec![record(mount_id, Uuid::new_v4(), "P/M", dir.path())],
         };
         let factory = DefaultMountProviderFactory::new();
         let reg = MountRegistry::empty();
-        reg.reload(&repo, &factory).await;
-        // The bad mount is skipped, not fatal.
-        assert!(reg.is_empty());
-        assert!(!reg.is_mount_root(&mount_id));
+        assert!(reg.reload(&FailingRepo, &factory).await.is_err());
+        reg.reload(&repo, &factory).await.unwrap();
+        assert!(reg.reload(&FailingRepo, &factory).await.is_err());
+        assert!(reg.is_mount_root(&mount_id));
+    }
+
+    /// A disk that is missing at boot dropped the mount, so its folder became
+    /// a plain one that took uploads into native storage.
+    #[tokio::test]
+    async fn reload_keeps_a_mount_whose_directory_is_missing() {
+        let mount_id = Uuid::new_v4();
+        let mut broken = record(Uuid::new_v4(), Uuid::new_v4(), "P/Broken", Path::new("/x"));
+        broken.kind = "unknown".to_string();
+        let repo = FakeRepo {
+            records: vec![
+                record(
+                    mount_id,
+                    Uuid::new_v4(),
+                    "Personal/Gone",
+                    Path::new("/nonexistent/path/xyz-123"),
+                ),
+                broken.clone(),
+            ],
+        };
+        let reg = MountRegistry::empty();
+        reg.reload(&repo, &DefaultMountProviderFactory::new())
+            .await
+            .unwrap();
+        assert!(reg.is_mount_root(&mount_id));
+        // A mount that cannot be built is still skipped, not fatal.
+        assert!(!reg.is_mount_root(&broken.mount_folder_id));
     }
 
     #[tokio::test]
@@ -286,7 +321,9 @@ mod tests {
             records: vec![record(mount_id, drive_id, "Personal/Media", dir.path())],
         };
         let reg = MountRegistry::empty();
-        reg.reload(&repo, &DefaultMountProviderFactory::new()).await;
+        reg.reload(&repo, &DefaultMountProviderFactory::new())
+            .await
+            .unwrap();
 
         // Exact match → empty remainder.
         let (cfg, rem) = reg
@@ -334,7 +371,8 @@ mod tests {
             },
             &DefaultMountProviderFactory::new(),
         )
-        .await;
+        .await
+        .unwrap();
         assert!(reg.is_mount_root(&first));
 
         // A second reload with a different mount set replaces the first entirely.
@@ -345,7 +383,8 @@ mod tests {
             },
             &DefaultMountProviderFactory::new(),
         )
-        .await;
+        .await
+        .unwrap();
         assert!(reg.is_mount_root(&second));
         assert!(
             !reg.is_mount_root(&first),
@@ -367,7 +406,9 @@ mod tests {
             ],
         };
         let reg = MountRegistry::empty();
-        reg.reload(&repo, &DefaultMountProviderFactory::new()).await;
+        reg.reload(&repo, &DefaultMountProviderFactory::new())
+            .await
+            .unwrap();
 
         // A path under the deeper mount resolves to the deeper mount.
         let (cfg, rem) = reg

@@ -44,7 +44,7 @@ impl MountProviderFactory for DefaultMountProviderFactory {
                     .get("read_only")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let provider = LocalFsMountProvider::new(path, read_only)?;
+                let provider = LocalFsMountProvider::new(path, read_only);
                 Ok(Arc::new(provider))
             }
             other => Err(DomainError::operation_not_supported(
@@ -103,20 +103,5 @@ mod tests {
                 .await,
         );
         assert_eq!(err.kind, ErrorKind::InvalidInput);
-    }
-
-    #[tokio::test]
-    async fn local_fs_nonexistent_path_errors() {
-        let factory = DefaultMountProviderFactory::new();
-        let err = expect_err(
-            factory
-                .build(
-                    "local_fs",
-                    &serde_json::json!({ "path": "/no/such/dir/xyz123" }),
-                )
-                .await,
-        );
-        // Propagated from LocalFsMountProvider::new (canonicalize failure).
-        assert_eq!(err.kind, ErrorKind::InternalError);
     }
 }

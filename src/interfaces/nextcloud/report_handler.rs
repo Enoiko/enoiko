@@ -23,7 +23,9 @@ use crate::application::ports::folder_ports::FolderUseCase;
 use crate::application::ports::inbound::SearchUseCase;
 use crate::common::di::AppState;
 use crate::domain::entities::file::File;
+use crate::domain::errors::{DomainError, found};
 use crate::infrastructure::services::path_resolver_service::ResolvedResource;
+use crate::interfaces::api::handlers::dav_paths::find_resource;
 use crate::interfaces::api::handlers::sync_collection;
 use crate::interfaces::api::handlers::webdav_handler::{
     dead_props_for, files_dead_props_map, folders_dead_props_map,
@@ -31,8 +33,7 @@ use crate::interfaces::api::handlers::webdav_handler::{
 use crate::interfaces::errors::AppError;
 use crate::interfaces::nextcloud::webdav_handler::{
     batch_resolve_ids, format_oc_id, format_oc_id_into, nc_collection_href_into, nc_href,
-    nc_href_into, nc_id_of, nc_resolve_or_fallback, nc_to_internal_path, write_file_response,
-    write_folder_response,
+    nc_href_into, nc_id_of, nc_to_internal_path, write_file_response, write_folder_response,
 };
 
 /// Handle WebDAV REPORT and SEARCH methods for Nextcloud compatibility.
@@ -311,7 +312,7 @@ async fn handle_search(
     let nresults = parse_nresults(body).unwrap_or(100);
 
     // Resolve folder scope from <d:href> inside <d:scope>.
-    let folder_id = resolve_scope_folder(&state, body, session).await;
+    let folder_id = resolve_scope_folder(&state, body, session).await?;
 
     let criteria = SearchCriteriaDto {
         name_contains: Some(term),
@@ -483,8 +484,8 @@ async fn handle_sync_collection(
     let chroot = session.require_chroot()?;
 
     let internal_path = nc_to_internal_path(chroot, subpath)?;
-    let resolved = nc_resolve_or_fallback(&state, &internal_path, chroot.drive_id)
-        .await
+    let resolved = find_resource(&state, &internal_path, chroot.drive_id)
+        .await?
         .ok_or_else(|| AppError::not_found("Resource not found"))?;
     let folder = match resolved {
         ResolvedResource::Folder(folder) => folder,
@@ -844,31 +845,38 @@ async fn resolve_scope_folder(
     state: &AppState,
     body: &str,
     session: &crate::interfaces::nextcloud::session::NcSession,
-) -> Option<String> {
-    let chroot = session.require_chroot().ok()?;
+) -> Result<Option<String>, DomainError> {
+    let Ok(chroot) = session.require_chroot() else {
+        return Ok(None);
+    };
     let url_user = &session.raw_username;
-    let href = parse_scope_href(body)?;
+    let Some(href) = parse_scope_href(body) else {
+        return Ok(None);
+    };
 
     // The href is typically `/files/{url_user}/subpath` or
     // `/remote.php/dav/files/{url_user}/subpath`. On a multi-drive
     // session the `{url_user}` segment carries the `~{uuid}` marker,
     // so we strip with the composite to find the real subpath. Using
     // `user.username` here would fail to match for non-home drives.
-    let subpath = extract_subpath_from_scope(&href, url_user)?;
+    let subpath = extract_subpath_from_scope(&href, url_user).unwrap_or_default();
     if subpath.is_empty() {
         // Root scope -- no folder_id filter needed.
-        return None;
+        return Ok(None);
     }
 
-    let internal_path =
-        crate::interfaces::nextcloud::webdav_handler::nc_to_internal_path(chroot, &subpath).ok()?;
+    let Ok(internal_path) =
+        crate::interfaces::nextcloud::webdav_handler::nc_to_internal_path(chroot, &subpath)
+    else {
+        return Ok(None);
+    };
 
+    // A failed lookup must not widen the search to the whole drive.
     let folder_service = &state.applications.folder_service;
-    folder_service
+    let folder = folder_service
         .get_folder_by_path(&internal_path, chroot.drive_id)
-        .await
-        .ok()
-        .map(|f| f.id)
+        .await;
+    Ok(found(folder)?.map(|f| f.id))
 }
 
 /// Extract the subpath portion from a scope href.

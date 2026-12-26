@@ -9,6 +9,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::application::services::mount_registry::{MountConfig, MountRegistry};
+use crate::domain::errors::DomainError;
 use crate::domain::services::authorization::Resource;
 use crate::domain::services::external_mount_id::{NodeId, is_external_id, parse_child_id};
 
@@ -113,6 +114,16 @@ impl MountRouter {
         }
     }
 
+    /// Error when `id` is in a mount that cannot be reached. For handlers that
+    /// send their status before they list.
+    pub async fn check_reachable(&self, id: &str) -> Result<(), DomainError> {
+        match self.classify(id) {
+            ResolvedId::MountRoot { cfg } => cfg.provider.stat(&NodeId::default()).await.map(drop),
+            ResolvedId::MountChild { cfg, node_id } => cfg.provider.stat(&node_id).await.map(drop),
+            ResolvedId::Regular => Ok(()),
+        }
+    }
+
     /// True when `id` addresses anything inside a mount (root or child).
     pub fn is_mount_id(&self, id: &str) -> bool {
         matches!(
@@ -139,7 +150,6 @@ mod tests {
     use crate::application::ports::external_mount_ports::{
         ExternalMountRecord, ExternalMountRepositoryPort,
     };
-    use crate::domain::errors::DomainError;
     use crate::domain::services::external_mount_id::encode_child_id;
     use crate::infrastructure::services::mount_provider_factory::DefaultMountProviderFactory;
     use async_trait::async_trait;
@@ -165,7 +175,9 @@ mod tests {
             mount_path: "Personal/M".to_string(),
         }]);
         let reg = Arc::new(MountRegistry::empty());
-        reg.reload(&repo, &DefaultMountProviderFactory::new()).await;
+        reg.reload(&repo, &DefaultMountProviderFactory::new())
+            .await
+            .unwrap();
         MountRouter::new(reg)
     }
 

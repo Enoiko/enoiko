@@ -791,13 +791,7 @@ impl FolderUseCase for FolderService {
         let folder = self
             .folder_storage
             .get_folder_by_path(&storage_path, drive_id)
-            .await
-            .map_err(|e| {
-                DomainError::internal_error(
-                    "FolderStorage",
-                    format!("Failed to get folder at path: {}: {}", path, e),
-                )
-            })?;
+            .await?;
 
         Ok(FolderDto::from(folder))
     }
@@ -1219,7 +1213,10 @@ impl FolderUseCase for FolderService {
             .await?;
         if let ResolvedId::MountChild { cfg, node_id } = self.mount_router.classify(id) {
             let dest = self.mount_dest_node(&cfg, dto.parent_id.as_deref())?;
-            let stat = cfg.provider.move_within(&node_id, &dest).await?;
+            let stat = cfg
+                .provider
+                .move_within(&node_id, &dest, None, false)
+                .await?;
             audit_mount_write("move", &cfg, caller_id, stat.node_id.as_str());
             let parent = mount_parent_id(&cfg, stat.node_id.as_str());
             return Ok(mount_folder_dto(&cfg, &parent, &stat));
@@ -2665,7 +2662,8 @@ mod mount_authz_integration {
                 &ExternalMountPgRepository::new(pool.clone()),
                 &DefaultMountProviderFactory::new(),
             )
-            .await;
+            .await
+            .unwrap();
         let router = Arc::new(MountRouter::new(registry));
         let fs = FolderService::new(
             Arc::new(FolderDbRepository::new(pool.clone())),
@@ -2775,7 +2773,8 @@ mod mount_authz_integration {
                 &ExternalMountPgRepository::new(pool.clone()),
                 &DefaultMountProviderFactory::new(),
             )
-            .await;
+            .await
+            .unwrap();
         let router = Arc::new(MountRouter::new(registry.clone()));
         let cfg = registry.get(&p.mount_folder_id).expect("registered");
 
@@ -2865,7 +2864,8 @@ mod mount_authz_integration {
                 &ExternalMountPgRepository::new(pool.clone()),
                 &DefaultMountProviderFactory::new(),
             )
-            .await;
+            .await
+            .unwrap();
         let router = Arc::new(MountRouter::new(registry));
         let folder_service = FolderService::new(
             Arc::new(FolderDbRepository::new(pool.clone())),
@@ -3015,7 +3015,8 @@ mod mount_authz_integration {
                 &ExternalMountPgRepository::new(pool.clone()),
                 &DefaultMountProviderFactory::new(),
             )
-            .await;
+            .await
+            .unwrap();
         let router = Arc::new(MountRouter::new(registry.clone()));
         let folder_service = FolderService::new(
             Arc::new(FolderDbRepository::new(pool.clone())),
@@ -3207,7 +3208,8 @@ mod mount_authz_integration {
                 &ExternalMountPgRepository::new(pool.clone()),
                 &DefaultMountProviderFactory::new(),
             )
-            .await;
+            .await
+            .unwrap();
         let folder_service = FolderService::new(
             Arc::new(FolderDbRepository::new(pool.clone())),
             acl(&pool),
@@ -3250,7 +3252,8 @@ mod mount_authz_integration {
                 &ExternalMountPgRepository::new(pool.clone()),
                 &DefaultMountProviderFactory::new(),
             )
-            .await;
+            .await
+            .unwrap();
         let cfg = registry.get(&p.mount_folder_id).expect("registered");
 
         let retrieval = FileRetrievalService::new_with_authz_for_test(

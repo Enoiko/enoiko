@@ -9,6 +9,8 @@ use crate::application::ports::resource_access_hook::ResourceAccessHook;
 use crate::application::ports::storage_ports::{FileReadPort, FileWritePort, StorageUsagePort};
 use crate::application::services::storage_usage_service::StorageUsageService;
 use crate::common::errors::{DomainError, ErrorKind};
+use crate::common::mime_detect::is_generic_mime;
+use crate::domain::errors::found;
 use crate::domain::services::authorization::{Permission, Resource, Subject};
 use crate::domain::services::name_conflict::ConflictPolicy;
 use crate::infrastructure::repositories::pg::FileBlobReadRepository;
@@ -666,10 +668,12 @@ impl FileUploadService {
         // drives).
         let parent_id = if path_normalized.contains('/') {
             if let Some(file_read) = &self.file_read {
-                file_read
-                    .get_parent_folder_id(path_normalized, drive_id)
-                    .await
-                    .ok()
+                // `None` is refused below; a failed lookup is not a bad request.
+                found(
+                    file_read
+                        .get_parent_folder_id(path_normalized, drive_id)
+                        .await,
+                )?
             } else {
                 None
             }
@@ -683,7 +687,7 @@ impl FileUploadService {
         //     parent Folder resource.
         //   * `parent_id.is_none()` → the write lands at the drive
         //     root (either the path was single-segment, or the
-        //     parent-folder lookup failed). We require Create on
+        //     parent folder does not exist). We require Create on
         //     the Drive itself — bundled with owner/editor/contributor
         //     role_grants, refused for viewer/commenter.
         let create_resource = match &parent_id {
@@ -952,7 +956,20 @@ impl FileUploadUseCase for FileUploadService {
                 // values the UPDATE just returned — a re-read would only fetch
                 // what we already know, at one extra round-trip per overwrite
                 // (WebDAV sync clients overwrite constantly).
-                let parts = file.into_parts();
+                let mut parts = file.into_parts();
+                // LOCK creates an empty file of unknown type; the PUT after it
+                // brings the content and its type (Enoiko #159).
+                if is_generic_mime(&parts.mime_type) && !is_generic_mime(content_type) {
+                    match self
+                        .file_write
+                        .set_type_if_generic(&file_id, &parts.name, content_type, &new_hash)
+                        .await
+                    {
+                        Ok(()) => parts.mime_type = content_type.to_string(),
+                        // The content is stored; only its description is not.
+                        Err(e) => warn!("Type of file {file_id} not updated: {e}"),
+                    }
+                }
                 let updated = crate::domain::entities::file::File::with_timestamps_and_blob_hash(
                     parts.id,
                     parts.name,

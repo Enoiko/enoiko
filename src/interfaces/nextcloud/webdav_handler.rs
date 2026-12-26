@@ -27,10 +27,12 @@ use crate::application::ports::trash_ports::TrashUseCase;
 use crate::application::services::overwrite_service::{Destination, Replaced};
 use crate::common::di::AppState;
 use crate::common::mime_detect::filename_from_path;
+use crate::domain::errors::found;
 use crate::domain::services::authorization::{Permission, Resource, Subject};
 use crate::domain::services::path_service::normalize_storage_name;
 use crate::infrastructure::services::path_resolver_service::ResolvedResource;
 use crate::infrastructure::services::webdav_dead_property_store::ResourceRef;
+use crate::interfaces::api::handlers::dav_paths::{find_create_target, find_resource};
 use crate::interfaces::api::handlers::webdav_handler::{
     PROPFIND_BATCH_SIZE, cas_write_patch, dead_props_for, enforce_native_lock, file_dead_props,
     files_dead_props_map, folder_dead_props, folders_dead_props_map, if_match_precondition_fails,
@@ -362,8 +364,8 @@ async fn handle_propfind(
     // resolver as native `/webdav/…`. Post-D7 the resolver is not
     // owner-scoped, so we `authz.require(Read, …)` on the returned
     // resource explicitly before emitting the multistatus.
-    let resolved = nc_resolve_or_fallback(&state, &internal_path, chroot.drive_id)
-        .await
+    let resolved = find_resource(&state, &internal_path, chroot.drive_id)
+        .await?
         .ok_or_else(|| AppError::not_found("Resource not found"))?;
 
     match resolved {
@@ -379,6 +381,10 @@ async fn handle_propfind(
                 .authorization
                 .require(Subject::User(user.id), Permission::Read, resource)
                 .await?;
+
+            if depth != "0" {
+                state.mount_router.check_reachable(&folder.id).await?;
+            }
 
             // It's a folder — stream the multistatus: children are fetched in
             // pages and serialized chunk by chunk, so memory stays O(batch)
@@ -468,39 +474,6 @@ async fn handle_propfind(
     }
 }
 
-/// NC-surface path resolution: try the single-query resolver, fall back
-/// to the double-query `get_*_by_path` pair when the resolver isn't
-/// configured. Same shape and drive-scope as the native surface —
-/// callers `authz.require(…)` on the returned resource.
-///
-/// `pub(crate)` so `report_handler.rs::handle_sync_collection` can reuse
-/// it instead of duplicating the resolver/fallback logic.
-pub(crate) async fn nc_resolve_or_fallback(
-    state: &Arc<AppState>,
-    internal_path: &str,
-    drive_id: Uuid,
-) -> Option<ResolvedResource> {
-    if let Some(resolver) = &state.path_resolver
-        && let Ok(r) = resolver
-            .resolve_path_in_drive(internal_path, drive_id)
-            .await
-    {
-        return Some(r);
-    }
-    let folder_service = &state.applications.folder_service;
-    if let Ok(folder) = folder_service
-        .get_folder_by_path(internal_path, drive_id)
-        .await
-    {
-        return Some(ResolvedResource::Folder(folder));
-    }
-    let file_service = &state.applications.file_retrieval_service;
-    if let Ok(file) = file_service.get_file_by_path(internal_path, drive_id).await {
-        return Some(ResolvedResource::File(file));
-    }
-    None
-}
-
 // ──────────────────── GET ────────────────────
 
 async fn handle_get(
@@ -527,8 +500,8 @@ async fn handle_get(
     // an existence probe (returns 200 empty); file GETs serve content.
     // Post-D7 the resolver is drive-scoped, so both branches
     // `authz.require(Read, …)` before responding.
-    let resolved = nc_resolve_or_fallback(&state, &internal_path, chroot.drive_id)
-        .await
+    let resolved = find_resource(&state, &internal_path, chroot.drive_id)
+        .await?
         .ok_or_else(|| AppError::not_found("File not found"))?;
 
     let file = match resolved {
@@ -642,8 +615,8 @@ async fn handle_head(
 
     // Single-query path resolution. Both branches `authz.require(Read, …)`
     // on the returned resource before responding.
-    let resolved = nc_resolve_or_fallback(&state, &internal_path, chroot.drive_id)
-        .await
+    let resolved = find_resource(&state, &internal_path, chroot.drive_id)
+        .await?
         .ok_or_else(|| AppError::not_found("File not found"))?;
 
     let file = match resolved {
@@ -745,7 +718,7 @@ async fn handle_proppatch(
     // per-user; the caller can favourite any resource they can see),
     // everything else is checked for `Update` once the ops are parsed.
     let (resource_ref, item_id, item_type, is_collection) =
-        match nc_resolve_or_fallback(&state, &internal_path, chroot.drive_id).await {
+        match find_resource(&state, &internal_path, chroot.drive_id).await? {
             Some(ResolvedResource::File(file)) => {
                 let id = Uuid::parse_str(&file.id)
                     .map_err(|_| AppError::not_found("Resource not found"))?;
@@ -890,7 +863,6 @@ async fn handle_put(
 ) -> Result<Response<Body>, AppError> {
     let chroot = session.require_chroot()?;
     let internal_path = nc_to_internal_path(chroot, subpath)?;
-    let file_service = &state.applications.file_retrieval_service;
     let upload_service = &state.applications.file_upload_service;
 
     let claimed_type = req
@@ -924,10 +896,15 @@ async fn handle_put(
     // bandwidth or disk I/O on a body the server is going to throw away.
     // The lookup is reused for the create-vs-update distinction below,
     // so this is also free of an extra DB hit.
-    let existing = file_service
-        .get_file_by_path(&internal_path, chroot.drive_id)
-        .await
-        .ok();
+    let (internal_path, existing) =
+        find_create_target(&state, internal_path, chroot.drive_id).await?;
+    let existing = match existing {
+        Some(ResolvedResource::File(file)) => Some(file),
+        Some(ResolvedResource::Folder(_)) => {
+            return Err(AppError::bad_request("Cannot PUT to a directory"));
+        }
+        None => None,
+    };
     let current_etag = existing.as_ref().map(|f| f.etag.as_str());
 
     if let Some(value) = req
@@ -949,28 +926,20 @@ async fn handle_put(
     // directory is 400, PUT under a missing parent is 409 (not the generic
     // 500 a downstream `NotFound` would otherwise surface as).
     if existing.is_none() {
-        if state
-            .applications
-            .folder_service
-            .get_folder_by_path(&internal_path, chroot.drive_id)
-            .await
-            .is_ok()
-        {
-            return Err(AppError::bad_request("Cannot PUT to a directory"));
-        }
         let parent_path = internal_path
             .rfind('/')
             .map(|i| &internal_path[..i])
             .unwrap_or("");
         if !parent_path.is_empty() {
-            state
-                .applications
-                .folder_service
-                .get_folder_by_path(parent_path, chroot.drive_id)
-                .await
-                .map_err(|_| {
-                    AppError::conflict(format!("Parent folder not found: {}", parent_path))
-                })?;
+            let folders = &state.applications.folder_service;
+            found(
+                folders
+                    .get_folder_by_path(parent_path, chroot.drive_id)
+                    .await,
+            )?
+            .ok_or_else(|| {
+                AppError::conflict(format!("Parent folder not found: {}", parent_path))
+            })?;
         }
     }
 
@@ -1167,21 +1136,12 @@ async fn handle_patch(
     // nothing isn't meaningful. On lookup failure, distinguish "it's a
     // directory" (409, matching the plain WebDAV surface) from "it
     // doesn't exist at all" (404) instead of collapsing both to 404.
-    let file = match file_service
-        .get_file_by_path(&internal_path, chroot.drive_id)
-        .await
-    {
-        Ok(file) => file,
-        Err(_) => {
-            if state
-                .applications
-                .folder_service
-                .get_folder_by_path(&internal_path, chroot.drive_id)
-                .await
-                .is_ok()
-            {
-                return Err(AppError::conflict("Cannot PATCH a directory"));
-            }
+    let file = match find_resource(&state, &internal_path, chroot.drive_id).await? {
+        Some(ResolvedResource::File(file)) => file,
+        Some(ResolvedResource::Folder(_)) => {
+            return Err(AppError::conflict("Cannot PATCH a directory"));
+        }
+        None => {
             return Err(AppError::not_found(format!(
                 "File not found: {}",
                 internal_path
@@ -1335,11 +1295,8 @@ async fn handle_mkcol(
     // walks ancestors one MKCOL at a time anyway, so dropping the
     // auto-create doesn't break real clients.
 
-    if folder_service
-        .get_folder_by_path(&internal_path, chroot.drive_id)
-        .await
-        .is_ok()
-    {
+    let (_, existing) = find_create_target(&state, internal_path, chroot.drive_id).await?;
+    if existing.is_some() {
         return Ok(Response::builder()
             .status(StatusCode::METHOD_NOT_ALLOWED)
             .body(Body::empty())
@@ -1372,12 +1329,13 @@ async fn handle_mkcol(
         format!("{}/{}", user_root, parent_segments.join("/"))
     };
 
-    let parent_folder = match folder_service
-        .get_folder_by_path(&parent_path, chroot.drive_id)
-        .await
-    {
-        Ok(folder) => folder,
-        Err(_) => {
+    let parent_folder = match found(
+        folder_service
+            .get_folder_by_path(&parent_path, chroot.drive_id)
+            .await,
+    )? {
+        Some(folder) => folder,
+        None => {
             return Ok(Response::builder()
                 .status(StatusCode::CONFLICT)
                 .body(Body::empty())
@@ -1438,8 +1396,8 @@ async fn handle_delete(
     // inside the downstream service (`trash_svc.move_to_trash` /
     // `delete_folder_with_perms` / `delete_file_with_perms` all take
     // `caller_id`).
-    let resolved = nc_resolve_or_fallback(&state, &internal_path, chroot.drive_id)
-        .await
+    let resolved = find_resource(&state, &internal_path, chroot.drive_id)
+        .await?
         .ok_or_else(|| AppError::not_found("Resource not found"))?;
 
     match resolved {
@@ -1564,12 +1522,11 @@ async fn handle_move(
     ) {
         return Err(err);
     }
-    let resolved = nc_resolve_or_fallback(&state, &src_internal, chroot.drive_id)
-        .await
+    let resolved = find_resource(&state, &src_internal, chroot.drive_id)
+        .await?
         .ok_or_else(|| AppError::not_found("Resource not found"))?;
 
-    let dest_existing =
-        nc_resolve_or_fallback(&state, &dest_internal_precheck, chroot.drive_id).await;
+    let dest_existing = find_resource(&state, &dest_internal_precheck, chroot.drive_id).await?;
     let dest_existed_before = dest_existing.is_some();
 
     if dest_existed_before && overwrite_forbidden {
@@ -1607,10 +1564,12 @@ async fn handle_move(
         Destination::SameParent
     } else {
         let dest_parent_internal = nc_to_internal_path(chroot, dest_parent_sub)?;
-        let dest_parent = folder_service
-            .get_folder_by_path(&dest_parent_internal, chroot.drive_id)
-            .await
-            .map_err(|_| AppError::not_found("Destination folder not found"))?;
+        let dest_parent = found(
+            folder_service
+                .get_folder_by_path(&dest_parent_internal, chroot.drive_id)
+                .await,
+        )?
+        .ok_or_else(|| AppError::not_found("Destination folder not found"))?;
         Destination::Parent(Some(dest_parent.id.clone()))
     };
 

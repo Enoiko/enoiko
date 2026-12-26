@@ -289,7 +289,11 @@ MOUNT_FIXTURE_MTIME_TOUCH="202101011200.00"
 
 seed_mount_fixtures() {
   rm -rf "$MOUNT_FIXTURE_ROOT"
-  mkdir -p "$MOUNT_FIXTURE_ROOT/rest" "$MOUNT_FIXTURE_ROOT/webdav"
+  mkdir -p "$MOUNT_FIXTURE_ROOT/rest" "$MOUNT_FIXTURE_ROOT/webdav" "$MOUNT_FIXTURE_ROOT/move"
+  for name in real case-nc case-dav one two three; do
+    printf '%s' "$name" > "$MOUNT_FIXTURE_ROOT/move/$name.txt"
+  done
+  ln -s real.txt "$MOUNT_FIXTURE_ROOT/move/link.txt"
   for surface in rest webdav; do
     printf 'fixed-mtime fixture\n' \
       > "$MOUNT_FIXTURE_ROOT/$surface/$MOUNT_FIXTURE_MTIME_FILE"
@@ -718,6 +722,8 @@ HURL_FILES=( \
   # rather than looking like three unrelated breakages.
   "$API_DIR/external_mounts_rest.hurl" \
   "$API_DIR/external_mounts_webdav.hurl" \
+  "$API_DIR/external_mounts_move.hurl" \
+  "$API_DIR/external_mounts_gone.hurl" \
   "$API_DIR/chunked_upload_cap.hurl" \
   "$API_DIR/nc_auth_failures.hurl" \
   "$API_DIR/dedup_create.hurl" \
@@ -783,6 +789,7 @@ HURL_FILES=( \
   "$API_DIR/webdav_nested_move_cascade.hurl" \
   "$API_DIR/webdav_move_copy_overwrite_regression.hurl" \
   "$API_DIR/webdav_overwrite_refused.hurl" \
+  "$API_DIR/webdav_move_same_row.hurl" \
   "$API_DIR/nfc_normalization.hurl" \
   "$API_DIR/webdav_sync_collection.hurl" \
   "$API_DIR/nc_webdav_sync_collection.hurl" \
@@ -877,6 +884,7 @@ LINK_EXPIRY_MID=$(( $(date -u +%s) + 60 * 86400 ))
 hurl --variables-file "$API_DIR/test.env" --file-root "$REPO_ROOT/tests" --test --jobs 1 \
   --variable "mount_rest_root=$MOUNT_FIXTURE_ROOT/rest" \
   --variable "mount_webdav_root=$MOUNT_FIXTURE_ROOT/webdav" \
+  --variable "mount_move_root=$MOUNT_FIXTURE_ROOT/move" \
   --variable "mount_mtime_file=$MOUNT_FIXTURE_MTIME_FILE" \
   --variable "link_expiry_mid=$LINK_EXPIRY_MID" \
   --variable "base_url=$base_url" \

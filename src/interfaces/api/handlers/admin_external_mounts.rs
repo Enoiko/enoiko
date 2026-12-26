@@ -22,6 +22,7 @@ use crate::application::ports::external_mount_ports::{
 use crate::common::di::AppState;
 use crate::domain::repositories::drive_repository::{DriveRepository, DriveRepositoryError};
 use crate::domain::repositories::folder_repository::FolderRepository;
+use crate::domain::services::external_mount_id::NodeId;
 use crate::infrastructure::repositories::pg::ExternalMountPgRepository;
 use crate::infrastructure::services::mount_provider_factory::DefaultMountProviderFactory;
 use crate::interfaces::errors::AppError;
@@ -113,10 +114,15 @@ pub async fn create_external_mount(
     // Build the provider config and validate it up front (path exists, etc.).
     let config = serde_json::json!({ "path": req.host_path, "read_only": req.read_only });
     let factory = DefaultMountProviderFactory::new();
-    factory
+    let provider = factory
         .build(&req.kind, &config)
         .await
         .map_err(|e| AppError::bad_request(format!("invalid mount configuration: {e}")))?;
+    provider.stat(&NodeId::default()).await.map_err(|_| {
+        AppError::bad_request(
+            "invalid mount configuration: host path is not an accessible directory",
+        )
+    })?;
 
     // The mount-root is a normal folder in the selected drive. All access to
     // the external provider is authorized against this folder, so personal
@@ -154,9 +160,6 @@ pub async fn create_external_mount(
     .await
     .map_err(|e| AppError::internal_error(format!("create mount row: {e}")))?;
 
-    // Hot-reload so the new mount is live immediately.
-    state.mount_router.registry().reload(&repo, &factory).await;
-
     tracing::info!(
         target: "audit",
         event = "external_mount.config",
@@ -168,6 +171,13 @@ pub async fn create_external_mount(
         reason = "external_mount_admin",
         "👮🏻‍♂️ external mount created",
     );
+
+    // Hot-reload so the new mount is live immediately.
+    state
+        .mount_router
+        .registry()
+        .reload(&repo, &factory)
+        .await?;
 
     // Return the freshly created mount.
     let created = repo
@@ -207,9 +217,6 @@ pub async fn delete_external_mount(
         .await
         .map_err(AppError::from)?;
 
-    let factory = DefaultMountProviderFactory::new();
-    state.mount_router.registry().reload(&repo, &factory).await;
-
     tracing::info!(
         target: "audit",
         event = "external_mount.config",
@@ -219,6 +226,13 @@ pub async fn delete_external_mount(
         reason = "external_mount_admin",
         "👮🏻‍♂️ external mount deleted",
     );
+
+    let factory = DefaultMountProviderFactory::new();
+    state
+        .mount_router
+        .registry()
+        .reload(&repo, &factory)
+        .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
