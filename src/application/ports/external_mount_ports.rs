@@ -122,7 +122,8 @@ pub trait ExternalMountProvider: Send + Sync + 'static {
     /// Create a child directory `name` under `parent`. Returns the new dir's stat.
     async fn create_dir(&self, parent: &NodeId, name: &str) -> Result<MountStat, DomainError>;
 
-    /// Stream-write a child file `name` under `parent`. Returns the new file's stat.
+    /// Stream-write a new child file `name` under `parent`. Returns its stat; an
+    /// existing `name` is `AlreadyExists` and stays as it is.
     async fn write_stream(
         &self,
         parent: &NodeId,

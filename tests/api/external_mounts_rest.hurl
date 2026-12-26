@@ -119,6 +119,19 @@ jsonpath "$.id" startsWith "ext:"
 jsonpath "$.folder_id" == "{{sub_id}}"
 
 
+# A second upload of the same name replaced the file, also for a caller who
+# may only create (#919).
+POST {{base_url}}/api/files/upload
+Authorization: Bearer {{token}}
+[MultipartFormData]
+folder_id: {{sub_id}}
+file: file,fixtures/hello.txt; text/plain
+
+HTTP 409
+[Asserts]
+jsonpath "$.error_type" == "AlreadyExists"
+
+
 # Folder metadata + listing of the `ext:` subfolder.
 GET {{base_url}}/api/folders/{{sub_id}}
 Authorization: Bearer {{token}}

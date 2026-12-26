@@ -122,7 +122,7 @@ impl LocalFsMountProvider {
         for segment in relpath.split('/') {
             // Reject empty / "." / ".." and re-use the storage-name validator
             // (no slashes, no null, not "."/"..").
-            if validate_storage_name(segment).is_err() {
+            if validate_name(segment).is_err() {
                 return Err(DomainError::not_found("ExternalMount", relpath));
             }
             out.push(segment);
@@ -466,19 +466,22 @@ impl ExternalMountProvider for LocalFsMountProvider {
             .resolve_write_target(&root, parent_path.join(name), name)
             .await?;
 
-        // Outside the cleanup below: a refused open must not delete anything.
-        let path = target.clone();
-        let file = tokio::task::spawn_blocking(move || {
+        let created = tokio::task::spawn_blocking(move || {
             let _guard = names_lock();
-            open_for_write(&root, &path)
+            let partial = PartialFile::new(create_for_write(&root, &target)?, target);
+            Ok((partial.try_clone()?, partial))
         })
         .await
         .map_err(|e| DomainError::internal_error("ExternalMount", format!("open task: {e}")))?
-        .map_err(|e| map_io_err(e, name))?;
+        .map_err(|e: io::Error| map_io_err(e, name));
+        if created.is_err() {
+            // A browser shows a network error instead of the reason when the
+            // answer comes before it has sent the whole body.
+            while let Some(Ok(_)) = body.next().await {}
+        }
+        let (file, partial) = created?;
         let mut file = tokio::fs::File::from_std(file);
 
-        // Stream to disk; on ANY error (stream / write / flush) the partial
-        // file is removed so a retry starts from a clean slate.
         let write_result = async {
             while let Some(chunk) = body.next().await {
                 let bytes: Bytes = chunk.map_err(|e| {
@@ -499,9 +502,10 @@ impl ExternalMountProvider for LocalFsMountProvider {
         // Closed first: Windows keeps the name of a deleted open file around.
         drop(file);
         if let Err(e) = write_result {
-            let _ = tokio::fs::remove_file(&target).await;
+            partial.remove().await;
             return Err(e);
         }
+        partial.keep();
 
         let node_id = Self::child_node_id(parent.as_str(), name);
         self.stat(&node_id).await
@@ -658,19 +662,19 @@ fn rename_over_placeholder(from: &Path, to: &Path) -> io::Result<()> {
     })
 }
 
-/// Open `path` (already resolved, below `root`) for an upload: created or
-/// truncated, never through a link that appeared after the resolution. Every
-/// component is opened relative to its parent's descriptor with `NOFOLLOW`,
-/// and the file is only truncated once it is known to be a regular file.
+/// Create `path` (already resolved, below `root`) for an upload. An existing
+/// entry is refused, a link too, also one that appeared after the resolution.
+/// Every parent is opened relative to its own parent's descriptor with
+/// `NOFOLLOW`.
 #[cfg(unix)]
-fn open_for_write(root: &Path, path: &Path) -> std::io::Result<std::fs::File> {
+fn create_for_write(root: &Path, path: &Path) -> io::Result<std::fs::File> {
     use rustix::fs::{Mode, OFlags, open, openat};
 
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let rel = path.strip_prefix(root).map_err(std::io::Error::other)?;
+    let rel = path.strip_prefix(root).map_err(io::Error::other)?;
     let name = rel
         .file_name()
-        .ok_or_else(|| std::io::Error::other("no file name"))?;
+        .ok_or_else(|| io::Error::other("no file name"))?;
     let mut dir = open(root, dir_flags, Mode::empty())?;
     for component in rel.parent().into_iter().flat_map(Path::components) {
         dir = openat(
@@ -680,46 +684,139 @@ fn open_for_write(root: &Path, path: &Path) -> std::io::Result<std::fs::File> {
             Mode::empty(),
         )?;
     }
-    // NONBLOCK so a FIFO fails instead of waiting for a reader.
     let fd = openat(
         &dir,
         name,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::from_raw_mode(0o666),
     )?;
-    truncate_regular(std::fs::File::from(fd))
+    Ok(std::fs::File::from(fd))
 }
 
-/// Windows has no `openat`: only the final component is protected here, the
-/// link itself is opened and then refused by its attribute.
+/// Windows has no `openat`: only the final component is protected here. Without
+/// the flag a dangling link would be followed and its target created.
+/// `DELETE` access is for [`PartialFile`].
 #[cfg(windows)]
-fn open_for_write(_root: &Path, path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+fn create_for_write(_root: &Path, path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const DELETE: u32 = 0x0001_0000;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
-    let file = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(false)
+        .access_mode(GENERIC_WRITE | DELETE)
+        .create_new(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(std::io::Error::other("symbolic link refused"));
-    }
-    truncate_regular(file)
+        .open(path)
+        .map_err(|e| {
+            // An existing directory is reported as "access denied".
+            if e.kind() == io::ErrorKind::PermissionDenied && path.symlink_metadata().is_ok() {
+                return io::ErrorKind::AlreadyExists.into();
+            }
+            e
+        })
 }
 
-fn truncate_regular(file: std::fs::File) -> std::io::Result<std::fs::File> {
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::other("not a regular file"));
+/// An unfinished upload. Removed when dropped, which is all that happens when
+/// the client goes away, and only the file it was made from: the name may lead
+/// to another one by then. A partial file stays if the server stops, on Unix
+/// also if it was renamed.
+struct PartialFile {
+    /// `None` once it is finished or being removed.
+    created: Option<(std::fs::File, PathBuf)>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl PartialFile {
+    fn new(file: std::fs::File, path: PathBuf) -> Self {
+        Self {
+            created: Some((file, path)),
+            runtime: tokio::runtime::Handle::current(),
+        }
     }
-    file.set_len(0)?;
-    Ok(file)
+
+    fn try_clone(&self) -> io::Result<std::fs::File> {
+        let (file, _) = self.created.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        file.try_clone()
+    }
+
+    fn keep(mut self) {
+        self.created = None;
+    }
+
+    async fn remove(mut self) {
+        if let Some(task) = self.start_removal() {
+            let _ = task.await;
+        }
+    }
+
+    /// Off the async threads: the lock and the disk can block.
+    fn start_removal(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let (file, path) = self.created.take()?;
+        Some(self.runtime.spawn_blocking(move || {
+            let _guard = names_lock();
+            match remove_created(&file, &path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => tracing::warn!(
+                    path = %path.display(),
+                    "partial mount upload not removed: {e}"
+                ),
+                _ => {}
+            }
+        }))
+    }
+}
+
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        self.start_removal();
+    }
+}
+
+/// Our own renames cannot get between the check and the removal, the caller
+/// holds [`names_lock`].
+#[cfg(unix)]
+fn remove_created(file: &std::fs::File, path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let (ours, there) = (file.metadata()?, std::fs::symlink_metadata(path)?);
+    if (ours.dev(), ours.ino()) != (there.dev(), there.ino()) {
+        return Err(io::Error::other("another file has the name now"));
+    }
+    std::fs::remove_file(path)
+}
+
+/// By handle, so no other file can be hit. It goes with the last open handle.
+#[cfg(windows)]
+fn remove_created(file: &std::fs::File, _path: &Path) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetFileInformationByHandle(
+            file: std::os::windows::io::RawHandle,
+            class: i32,
+            info: *const u8,
+            size: u32,
+        ) -> i32;
+    }
+    const FILE_DISPOSITION_INFO: i32 = 4;
+    let delete = 1u8;
+    // SAFETY: the handle is open, and the info class is one BOOLEAN.
+    match unsafe {
+        SetFileInformationByHandle(file.as_raw_handle(), FILE_DISPOSITION_INFO, &delete, 1)
+    } {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
 }
 
 /// Validate a single new name component (mkdir / upload / rename target).
 fn validate_name(name: &str) -> Result<(), DomainError> {
+    // `a.txt:x` is a second, hidden stream of the file `a.txt` on NTFS.
+    if cfg!(windows) && name.contains(':') {
+        return Err(DomainError::validation_error(format!(
+            "invalid name '{name}': ':' is not possible on Windows"
+        )));
+    }
     validate_storage_name(name)
         .map_err(|reason| DomainError::validation_error(format!("invalid name '{name}': {reason}")))
 }
@@ -1129,25 +1226,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_overwrites_existing_file() {
-        use futures::stream;
-        let dir = tempdir().unwrap();
-        std::fs::write(dir.path().join("f.txt"), b"old-and-longer").unwrap();
-        let p = provider(dir.path());
-        let body: MountByteStream<'static> =
-            Box::pin(stream::once(async { Ok(Bytes::from_static(b"new")) }));
-        let s = p
-            .write_stream(&NodeId("".into()), "f.txt", body)
-            .await
-            .unwrap();
-        assert_eq!(s.size, 3);
-        assert_eq!(
-            std::fs::read(dir.path().join("f.txt")).unwrap(),
-            b"new".to_vec()
-        );
-    }
-
-    #[tokio::test]
     async fn write_multi_chunk_concatenates() {
         use futures::stream;
         let dir = tempdir().unwrap();
@@ -1262,48 +1340,158 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(err.kind, crate::domain::errors::ErrorKind::NotFound);
+            // The check above resolves the link, this is what stops a late one.
+            assert!(create_for_write(dir.path(), &dir.path().join(name)).is_err());
         }
         assert_eq!(std::fs::read(&secret).unwrap(), b"outside");
         assert!(!dangling.exists());
         assert!(link.symlink_metadata().is_ok(), "the link was deleted");
     }
 
-    /// The allowed twin: a link that stays inside the mount keeps working and
-    /// stays a link.
+    /// A link inside the mount is an existing name like any other.
     #[tokio::test]
-    async fn upload_onto_an_inner_symlink_updates_its_target() {
+    async fn upload_onto_an_inner_symlink_is_refused() {
         let dir = tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("real")).unwrap();
-        let real = dir.path().join("real/a.txt");
-        std::fs::write(&real, b"old-and-longer").unwrap();
+        let real = dir.path().join("real.txt");
+        std::fs::write(&real, b"old").unwrap();
         let link = dir.path().join("a.txt");
         if !symlink_file(&real, &link) {
             eprintln!("skipped: no symlink privilege");
             return;
         }
-        let p = provider(dir.path());
-        p.write_stream(&NodeId("".into()), "a.txt", body(b"new"))
+        let err = provider(dir.path())
+            .write_stream(&NodeId("".into()), "a.txt", body(b"new"))
             .await
-            .unwrap();
-        assert_eq!(std::fs::read(&real).unwrap(), b"new");
+            .unwrap_err();
+        assert_eq!(err.kind, crate::domain::errors::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&real).unwrap(), b"old");
         assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
     }
 
-    /// What `resolve_write_target` cannot see: the link shows up after it ran.
-    #[test]
-    fn open_for_write_refuses_a_link_that_appeared_late() {
+    /// An upload replaced a file of the same name, for callers who may only
+    /// create (#919). The second upload also breaks off: the cleanup must not
+    /// remove the file that was there.
+    #[tokio::test]
+    async fn upload_onto_an_existing_name_changes_nothing() {
         let dir = tempdir().unwrap();
-        let outside = tempdir().unwrap();
-        let secret = outside.path().join("target.txt");
-        std::fs::write(&secret, b"outside").unwrap();
-        let link = dir.path().join("link.txt");
-        if !symlink_file(&secret, &link) {
-            eprintln!("skipped: no symlink privilege");
-            return;
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"old").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let p = provider(dir.path());
+        let broken: MountByteStream<'static> = Box::pin(futures::stream::iter(vec![
+            Ok(Bytes::from_static(b"new")),
+            Err(io::Error::other("boom")),
+        ]));
+        let mut uploads = vec![
+            ("a.txt", body(b"new")),
+            ("a.txt", broken),
+            ("sub", body(b"new")),
+        ];
+        // NTFS finds the same file under another case, ext4 has two files then.
+        if cfg!(windows) {
+            uploads.push(("A.TXT", body(b"new")));
         }
-        assert!(open_for_write(dir.path(), &link).is_err());
-        assert_eq!(std::fs::read(&secret).unwrap(), b"outside");
-        assert!(open_for_write(dir.path(), &dir.path().join("new.txt")).is_ok());
+        for (name, body) in uploads {
+            let err = p
+                .write_stream(&NodeId("".into()), name, body)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.kind,
+                crate::domain::errors::ErrorKind::AlreadyExists,
+                "{name}"
+            );
+            assert_eq!(std::fs::read(&file).unwrap(), b"old", "{name}");
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    /// On NTFS an upload to `a.txt:x` wrote a second stream into the existing
+    /// `a.txt`, and `a.txt::$DATA` reads it.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn streams_of_a_file_are_out_of_reach() {
+        use crate::domain::errors::ErrorKind;
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"old").unwrap();
+        std::fs::write(dir.path().join("b.txt"), b"b").unwrap();
+        let p = provider(dir.path());
+        let (root, b) = (NodeId("".into()), NodeId("b.txt".into()));
+        for name in ["a.txt:x", "a.txt::$DATA"] {
+            for refused in [
+                p.write_stream(&root, name, body(b"new")).await,
+                p.create_dir(&root, name).await,
+                p.rename(&b, name).await,
+                p.move_within(&b, &root, Some(name), true).await,
+            ] {
+                assert_eq!(refused.unwrap_err().kind, ErrorKind::InvalidInput, "{name}");
+            }
+            let read = p.stat(&NodeId(name.into())).await;
+            assert_eq!(read.unwrap_err().kind, ErrorKind::NotFound, "{name}");
+        }
+        assert!(std::fs::read(dir.path().join("a.txt:x")).is_err());
+        assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), b"old");
+    }
+
+    /// The browser showed "network error" for a big file, the answer came first.
+    #[tokio::test]
+    async fn a_refused_upload_reads_the_body_to_its_end() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"old").unwrap();
+        let read = std::sync::atomic::AtomicUsize::new(0);
+        let body: MountByteStream<'_> = Box::pin(futures::stream::iter(0..3).map(|_| {
+            read.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(Bytes::from_static(b"new"))
+        }));
+        let refused = provider(dir.path())
+            .write_stream(&NodeId("".into()), "a.txt", body)
+            .await;
+        assert!(refused.is_err());
+        assert_eq!(read.into_inner(), 3);
+    }
+
+    /// A client that goes away drops the whole future, no error comes back.
+    #[tokio::test]
+    async fn a_dropped_upload_leaves_nothing_behind() {
+        let dir = tempdir().unwrap();
+        let p = provider(dir.path());
+        let stalled: MountByteStream<'static> = Box::pin(
+            futures::stream::once(async { Ok(Bytes::from_static(b"partial")) })
+                .chain(futures::stream::pending()),
+        );
+        let root = NodeId("".into());
+        let mut upload = Box::pin(p.write_stream(&root, "a.txt", stalled));
+        let target = dir.path().join("a.txt");
+        tokio::select! {
+            _ = &mut upload => panic!("the upload cannot finish"),
+            _ = async {
+                while !target.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            } => {}
+        }
+        drop(upload);
+        // On Windows the name goes with the last handle, a write may hold one.
+        for _ in 0..200 {
+            if !target.exists() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the partial file stayed");
+    }
+
+    /// Someone else removed the partial file and took its name.
+    #[tokio::test]
+    async fn cleanup_spares_a_file_it_did_not_create() {
+        let dir = tempdir().unwrap();
+        let (path, moved) = (dir.path().join("a.txt"), dir.path().join("moved.txt"));
+        let file = create_for_write(dir.path(), &path).unwrap();
+        let partial = PartialFile::new(file, path.clone());
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::write(&path, b"other").unwrap();
+        partial.remove().await;
+        assert_eq!(std::fs::read(&path).unwrap(), b"other");
     }
 
     /// The root guard only looked at the node id, so deleting a link to `.`
