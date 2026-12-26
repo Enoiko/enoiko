@@ -2095,7 +2095,6 @@ impl BlobHandler {
             }
         }
 
-        let mut tx = self.pool.begin().await.map_err(db)?;
         let swapped = sqlx::query(
             "UPDATE storage.chunk_manifests
                 SET chunk_hashes = $2, chunk_sizes = $3, chunk_count = $4,
@@ -2107,24 +2106,16 @@ impl BlobHandler {
         .bind(chunk_sizes.iter().map(|s| *s as i64).collect::<Vec<_>>())
         .bind(chunk_hashes.len() as i32)
         .bind(&old)
-        .execute(&mut *tx)
+        .execute(self.pool.as_ref())
         .await
         .map_err(db)?
         .rows_affected();
         if swapped == 0 {
             return Ok(false);
         }
-        sqlx::query(
-            "UPDATE storage.blobs
-                SET ref_count   = GREATEST(ref_count - 1, 0),
-                    orphaned_at = CASE WHEN GREATEST(ref_count - 1, 0) = 0 THEN now() ELSE orphaned_at END
-              WHERE hash = ANY($1)",
-        )
-        .bind(&old)
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
-        tx.commit().await.map_err(db)?;
+        // Not in one transaction with the swap, which would hold the manifest
+        // while it waits for chunks. A crash in between leaks references.
+        self.release_chunk_refs(self.pool.as_ref(), &old).await;
         self.manifest_cache.invalidate(file_hash).await;
         audit_ref_count(
             refcount_audit_table::CHUNK_MANIFESTS,
@@ -2905,25 +2896,27 @@ impl BlobHandler {
                 .buffer_unordered(Self::CHUNK_UPLOAD_CONCURRENCY)
                 .try_collect()
                 .await?;
-            let (hashes, stored): (Vec<String>, Vec<i64>) = restored.into_iter().unzip();
-            sqlx::query(
-                "UPDATE storage.blobs b SET stored_bytes = t.s
-                   FROM UNNEST($1::text[], $2::bigint[]) AS t(h, s)
-                  WHERE b.hash = t.h",
-            )
-            .bind(&hashes)
-            .bind(&stored)
-            .execute(pool.as_ref())
-            .await
-            .map_err(|e| {
-                DomainError::internal_error("Dedup", format!("Failed to update restored: {e}"))
-            })?;
+            // Row by row: a statement for all of them would hold several locks,
+            // and two uploads that repair the same chunks could deadlock.
+            for (hash, stored) in &restored {
+                sqlx::query("UPDATE storage.blobs SET stored_bytes = $2 WHERE hash = $1")
+                    .bind(hash)
+                    .bind(stored)
+                    .execute(pool.as_ref())
+                    .await
+                    .map_err(|e| {
+                        DomainError::internal_error(
+                            "Dedup",
+                            format!("Failed to update restored: {e}"),
+                        )
+                    })?;
+            }
             tracing::warn!(
                 target: "audit",
                 event = "storage.chunks_restored",
                 reason = "missing_from_active_storage",
-                count = hashes.len(),
-                sample = %hashes[0],
+                count = restored.len(),
+                sample = %restored[0].0,
                 "👮🏻‍♂️ known content was missing in the active storage and has been \
                  stored again from an upload. Run backend_consistency to see what \
                  else is missing",
