@@ -69,6 +69,17 @@ pub struct FolderService {
     /// build the service without a bus; a `None` bus is a silent no-op
     /// on the publish path (no fan-out, no audit).
     bus: Option<Arc<dyn crate::application::ports::message_bus_ports::MessageBus>>,
+    /// Trash service. `None` means this deployment has no trash, and a
+    /// delete is therefore permanent — that is the ONLY way a folder is
+    /// removed for good, which is what makes a failing trash an error
+    /// rather than a reason to destroy the row.
+    ///
+    /// Held here so the orchestration sits beside `delete_folder_with_perms`
+    /// rather than in a handler, mirroring `FileManagementService`. The two
+    /// doors used to differ — files decided in the service, folders in
+    /// `folder_handler` — so the next person touching one had to know where
+    /// the other kept its decision.
+    trash_service: Option<Arc<crate::application::services::trash_service::TrashService>>,
 }
 
 /// A folder tree hidden by [`FolderService::set_aside_with_perms`].
@@ -341,12 +352,18 @@ impl FolderService {
         Ok(())
     }
 
-    /// Creates a new folder service
+    /// Creates a new folder service.
+    ///
+    /// `trash_service` is required rather than wired by a builder: `None`
+    /// means a delete is PERMANENT, so a forgotten builder call would
+    /// silently destroy folders — the failure this service exists to
+    /// prevent. Stating it at every construction site is the point.
     pub fn new(
         folder_storage: Arc<FolderDbRepository>,
         authz: Arc<PgAclEngine>,
         file_lifecycle: Arc<FileLifecycleService>,
         mount_router: Arc<MountRouter>,
+        trash_service: Option<Arc<crate::application::services::trash_service::TrashService>>,
     ) -> Self {
         Self {
             folder_storage,
@@ -356,6 +373,7 @@ impl FolderService {
             drive_repo: None,
             storage_usage: None,
             bus: None,
+            trash_service,
         }
     }
 
@@ -423,6 +441,41 @@ impl FolderService {
             }
             _ => Err(cross_boundary_move_err()),
         }
+    }
+
+    /// Delete a folder: into the trash where there is one, for good where
+    /// there is not. Returns whether it is in the trash now.
+    ///
+    /// A failing trash is an error and never a reason to delete for good —
+    /// `trash_or_delete` enforces that by construction, since permanent
+    /// deletion is reachable only on its `None` arm.
+    ///
+    /// External mounts take the permanent path deliberately: a mount has no
+    /// trash, so attempting one would always fail and — before
+    /// `trash_or_delete` existed — that failure is precisely what fell
+    /// through to a permanent delete. Here it is a stated branch instead.
+    ///
+    /// Lives in the service so both doors decide in the same layer. Folder
+    /// deletion used to decide in `folder_handler` while file deletion
+    /// decided in `FileManagementService`, so the next person touching one
+    /// had to know where the other kept its decision.
+    pub async fn trash_or_delete_with_perms(
+        &self,
+        id: &str,
+        caller_id: Uuid,
+    ) -> Result<bool, DomainError> {
+        if self.mount_router.is_mount_id(id) {
+            self.delete_folder_with_perms(id, caller_id).await?;
+            return Ok(false);
+        }
+        crate::application::services::trash_service::trash_or_delete(
+            self.trash_service.as_deref(),
+            id,
+            "folder",
+            caller_id,
+            self.delete_folder_with_perms(id, caller_id),
+        )
+        .await
     }
 
     /// Wires the drive repository, enabling D5
@@ -2674,6 +2727,8 @@ mod mount_authz_integration {
                 crate::application::services::file_lifecycle_service::FileLifecycleService::new(),
             ),
             router,
+            // No trash: these tests exercise the delete path itself.
+            None,
         );
         (fs, p.mount_folder_id.to_string(), p.owner_id)
     }
@@ -2874,6 +2929,7 @@ mod mount_authz_integration {
                 crate::application::services::file_lifecycle_service::FileLifecycleService::new(),
             ),
             router.clone(),
+            None,
         );
         let retrieval = FileRetrievalService::new_with_authz_for_test(
             Arc::new(FileBlobReadRepository::new_stub()),
@@ -3024,6 +3080,7 @@ mod mount_authz_integration {
                 crate::application::services::file_lifecycle_service::FileLifecycleService::new(),
             ),
             router.clone(),
+            None,
         );
 
         let cfg = registry.get(&p.mount_folder_id).expect("mount registered");
@@ -3215,6 +3272,7 @@ mod mount_authz_integration {
                 crate::application::services::file_lifecycle_service::FileLifecycleService::new(),
             ),
             Arc::new(MountRouter::new(registry.clone())),
+            None,
         );
         let cfg = registry.get(&mount_folder_id).expect("mount registered");
 
@@ -3477,6 +3535,7 @@ mod cascade_hook_integration_tests {
             Arc::new(MountRouter::new(Arc::new(
                 crate::application::services::mount_registry::MountRegistry::empty(),
             ))),
+            None,
         );
 
         // Build parent/child via the production create path — it stamps
