@@ -1141,6 +1141,56 @@ Authorization: Bearer {{owner_token}}
 HTTP 204
 
 
+# A link can be granted on an item of another drive too. Password and end date
+# hold for all its grants, so the rules of both drives count.
+POST {{base_url}}/api/shares
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{ "item_id": "{{file_id}}", "item_type": "file", "password": "LinkPass123!" }
+
+HTTP 201
+[Captures]
+two_drive_share_id: jsonpath "$.id"
+
+PATCH {{base_url}}/api/drives/{{shared_drive_id}}/policies
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "forbid_sharing": false, "require_public_link_password": true, "max_public_link_days": 36500 }
+
+HTTP 200
+
+PUT {{base_url}}/api/grants/role
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{
+  "subject":    { "type": "token", "id": "{{two_drive_share_id}}" },
+  "resource":   { "type": "folder", "id": "{{shared_root_id}}" },
+  "role":       "viewer",
+  "expires_at": "2099-01-01T00:00:00Z"
+}
+
+HTTP 200
+
+PUT {{base_url}}/api/shares/{{two_drive_share_id}}
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{ "password": "" }
+
+HTTP 405
+
+PUT {{base_url}}/api/shares/{{two_drive_share_id}}
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{ "expires_at": "2999-01-01T00:00:00Z" }
+
+HTTP 405
+
+DELETE {{base_url}}/api/shares/{{two_drive_share_id}}
+Authorization: Bearer {{owner_token}}
+
+HTTP 204
+
+
 # Cleanup the shared drive: empty (no content was added) → delete
 # via DELETE /api/drives/{id}. dp_owner is Owner so the call
 # carries Manage; the per-drive empty-before-delete guard passes
