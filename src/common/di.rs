@@ -2365,7 +2365,7 @@ impl AppServiceFactory {
         // holder of the shared router.
         let mount_registry =
             Arc::new(crate::application::services::mount_registry::MountRegistry::empty());
-        if self.config.features.enable_external_mounts {
+        if self.config.features.enable_external_mounts && matches!(bootstrap, Bootstrap::Serving) {
             let repo = crate::infrastructure::repositories::pg::ExternalMountPgRepository::new(
                 pool.clone(),
             );
