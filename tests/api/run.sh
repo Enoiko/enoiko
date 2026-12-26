@@ -711,6 +711,7 @@ HURL_FILES=( \
   "$API_DIR/grants_non_file_resources.hurl" \
   "$API_DIR/drives_foundation.hurl" \
   "$API_DIR/drives_membership.hurl" \
+  "$API_DIR/drive_last_owner.hurl" \
   "$API_DIR/move_copy_without_target.hurl" \
   "$API_DIR/drive_internal_group.hurl" \
   "$API_DIR/external_users.hurl" \
