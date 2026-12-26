@@ -9,11 +9,10 @@ use quick_xml::{
 };
 use std::sync::Arc;
 
-use crate::application::ports::file_ports::FileRetrievalUseCase;
-use crate::application::ports::folder_ports::FolderUseCase;
 use crate::application::ports::trash_ports::TrashUseCase;
 use crate::common::di::AppState;
 use crate::domain::services::name_conflict::ConflictPolicy;
+use crate::interfaces::api::handlers::dav_paths::find_resource;
 use crate::interfaces::errors::AppError;
 use crate::interfaces::nextcloud::webdav_handler::{
     batch_resolve_ids, extract_nc_subpath_from_dest, format_oc_id, nc_id_of, nc_to_internal_path,
@@ -161,16 +160,9 @@ async fn handle_restore(
             extract_nc_subpath_from_dest(&dest_header, &session.raw_username)
     {
         let dest_internal = nc_to_internal_path(chroot, &dest_subpath)?;
-        let folder_service = &state.applications.folder_service;
-        let file_service = &state.applications.file_retrieval_service;
-        let dest_taken = file_service
-            .get_file_by_path(&dest_internal, chroot.drive_id)
-            .await
-            .is_ok()
-            || folder_service
-                .get_folder_by_path(&dest_internal, chroot.drive_id)
-                .await
-                .is_ok();
+        let dest_taken = find_resource(&state, &dest_internal, chroot.drive_id)
+            .await?
+            .is_some();
         if dest_taken {
             return Ok(Response::builder()
                 .status(StatusCode::PRECONDITION_FAILED)
