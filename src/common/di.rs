@@ -507,7 +507,7 @@ impl AppServiceFactory {
         // promise.
         {
             use crate::infrastructure::services::storage_key_probe::{
-                self, DEFAULT_SAMPLE, KeyProbe, fatal_message,
+                self, DEFAULT_SAMPLE, KeyProbe, fatal_message, missing_message,
             };
 
             // `off` is the documented escape hatch, for an operator who knows
@@ -536,6 +536,22 @@ impl AppServiceFactory {
                 }
                 KeyProbe::Empty => {
                     tracing::debug!("storage key probe: nothing stored yet, or probe disabled");
+                }
+                KeyProbe::ContentMissing { sampled, hashes } => {
+                    let entry = active_backend_name
+                        .read()
+                        .map(|g| g.clone())
+                        .unwrap_or_else(|_| "unknown".to_string());
+                    tracing::error!(
+                        target: "audit",
+                        event = "storage.content_missing",
+                        reason = "not_in_active_storage",
+                        entry = %entry,
+                        sampled,
+                        missing = hashes.len(),
+                        "🔑 {}",
+                        missing_message(sampled, &hashes, &entry)
+                    );
                 }
                 // Never fatal. A backend that is briefly unreachable must not
                 // stop the server from starting — that would turn a transient
