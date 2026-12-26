@@ -756,7 +756,14 @@ mod tests {
             "OXICLOUD_SERVER_PROT",
             "OXICLOUD_PORT",
         ];
-        for (file, at_least) in [("example.env", 190), ("docs/config/env.md", 160)] {
+        for (file, at_least) in [
+            ("example.env", 190),
+            ("docs/config/env.md", 160),
+            ("charts/enoiko/templates/configmap.yaml", 5),
+            ("charts/enoiko/values.yaml", 3),
+            ("tools/nix/module.nix", 20),
+            ("tests/common/server.env", 40),
+        ] {
             let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
             let text = std::fs::read_to_string(&path).expect("file is shipped");
             let names: std::collections::BTreeSet<String> = text
