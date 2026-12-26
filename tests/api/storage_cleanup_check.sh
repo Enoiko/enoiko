@@ -494,13 +494,7 @@ fi
 # land under `.uploads/<session_id>/`; NC sessions land under
 # `.uploads/nextcloud/<user>/<session_id>/`.
 #
-# We deliberately do NOT check the direct-PUT spool dir here: when
-# `OXICLOUD_UPLOAD_TEMP_DIR` is unset (the default in the test env)
-# it falls back to the OS temp dir (`/tmp/…`) which is shared with
-# the rest of the system and would produce false positives. To
-# extend the check to direct-PUT, set OXICLOUD_UPLOAD_TEMP_DIR in
-# tests/common/server.env to a path under $STORAGE_PATH and add it
-# to the find list below.
+# Direct PUTs have no spool: they stream into the chunk store.
 UPLOAD_FILES=$(find "$STORAGE_PATH/.uploads"  -type f 2>/dev/null || true)
 
 if [[ -n "$THUMB_FILES" ]]; then
