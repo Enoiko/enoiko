@@ -78,12 +78,16 @@ pub enum KeyProbe {
     /// At least one object is encrypted under a key this server does not hold.
     /// Terminal: no amount of restarting or waiting changes it.
     KeyMissing { hashes: Vec<String> },
+    /// The active storage does not hold content the database knows (#193): the
+    /// server was most likely started on another storage. Not fatal, one lost
+    /// object must not take the whole server down.
+    ContentMissing { sampled: usize, hashes: Vec<String> },
     /// The store holds no objects, so there is nothing to say. A fresh
     /// install, and NOT a pass — distinguished so a caller cannot read
     /// "nothing to check" as "checked and fine".
     Empty,
     /// Reads failed for reasons that are not about keys: the backend is
-    /// unreachable, an object is absent, permissions. Never fatal — a
+    /// unreachable, permissions. Never fatal — a
     /// transient S3 outage must not stop a server from starting.
     Inconclusive { checked: usize, reason: String },
 }
@@ -96,7 +100,9 @@ impl KeyProbe {
     }
 }
 
-/// Sample the oldest `sample` objects and try to read a few bytes of each.
+/// Sample the oldest `sample` objects and try to read a few bytes of each, and
+/// look whether the newest `sample` are there: after a switch and back, only the
+/// newest are missing.
 ///
 /// `sample` of 0 disables the probe and returns `Empty`.
 pub async fn probe_key_coverage(
@@ -107,6 +113,8 @@ pub async fn probe_key_coverage(
     if sample == 0 {
         return KeyProbe::Empty;
     }
+    // Past the read cache, which may still hold what the storage does not.
+    let backend = backend.uncached().unwrap_or_else(|| backend.clone());
 
     // Oldest first — see the module docs. `ref_count > 0` because an orphan is
     // awaiting collection and its unreadability is not worth refusing a boot
@@ -132,6 +140,7 @@ pub async fn probe_key_coverage(
     }
 
     let mut missing = Vec::new();
+    let mut absent = Vec::new();
     let mut inconclusive: Option<String> = None;
     let mut checked = 0usize;
 
@@ -153,8 +162,9 @@ pub async fn probe_key_coverage(
             Err(e) if e.kind == ErrorKind::StorageKeyUnavailable => {
                 missing.push(hash.clone());
             }
+            Err(e) if e.kind == ErrorKind::NotFound => absent.push(hash.clone()),
             Err(e) => {
-                // Unreachable backend, absent object, permissions. Recorded
+                // Unreachable backend, permissions. Recorded
                 // but never fatal: refusing to boot because S3 blipped would
                 // be a worse failure than the one being guarded against.
                 inconclusive.get_or_insert(format!("{hash}: {e}"));
@@ -165,10 +175,61 @@ pub async fn probe_key_coverage(
     if !missing.is_empty() {
         return KeyProbe::KeyMissing { hashes: missing };
     }
+
+    // A storage that already failed to answer is not asked again.
+    let more = if inconclusive.is_some() {
+        0
+    } else {
+        sample as i64
+    };
+    let newest: Vec<String> = match sqlx::query_scalar(
+        "SELECT hash FROM storage.blobs WHERE ref_count > 0 ORDER BY created_at DESC LIMIT $1",
+    )
+    .bind(more)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(newest) => newest,
+        Err(e) => {
+            inconclusive.get_or_insert(format!("could not list blobs: {e}"));
+            Vec::new()
+        }
+    };
+    let mut sampled = hashes.len();
+    for hash in newest.into_iter().filter(|hash| !hashes.contains(hash)) {
+        sampled += 1;
+        match backend.blob_exists(&hash).await {
+            Ok(true) => {}
+            Ok(false) => absent.push(hash),
+            Err(e) => {
+                inconclusive.get_or_insert(format!("{hash}: {e}"));
+            }
+        }
+    }
+    if !absent.is_empty() {
+        return KeyProbe::ContentMissing {
+            sampled,
+            hashes: absent,
+        };
+    }
     if let Some(reason) = inconclusive {
         return KeyProbe::Inconclusive { checked, reason };
     }
     KeyProbe::Readable { checked }
+}
+
+/// The operator-facing text when known content is not in the active storage.
+pub fn missing_message(sampled: usize, hashes: &[String], entry: &str) -> String {
+    format!(
+        "{n} of {sampled} sampled objects that the database knows are NOT in the active storage \
+         '{entry}', for example {first}. Files with this content cannot be downloaded. The server \
+         was probably started on another storage: a storage entry was added, renamed or selected \
+         without a migration, or a disk is not mounted. Nothing has been deleted. Go back to the \
+         former storage before new files come in, and move with the storage migration. The job `backend_consistency` lists \
+         everything that is missing",
+        n = hashes.len(),
+        first = hashes.first().map(String::as_str).unwrap_or("-"),
+    )
 }
 
 /// The operator-facing text for a fatal finding.
@@ -226,6 +287,13 @@ mod tests {
             .is_fatal()
         );
         assert!(!KeyProbe::Readable { checked: 3 }.is_fatal());
+        assert!(
+            !KeyProbe::ContentMissing {
+                sampled: 6,
+                hashes: vec!["abc".into()]
+            }
+            .is_fatal()
+        );
         // A fresh install has nothing to check, which is not the same as
         // having checked.
         assert!(!KeyProbe::Empty.is_fatal());
@@ -255,5 +323,69 @@ mod tests {
     fn a_sample_of_zero_disables_the_probe() {
         // Checked without a database: 0 short-circuits before any query.
         assert_eq!(DEFAULT_SAMPLE, 3);
+    }
+}
+
+#[cfg(all(test, feature = "integration_tests"))]
+#[allow(dead_code)]
+mod integration_tests {
+    use super::*;
+    use crate::infrastructure::services::local_blob_backend::LocalBlobBackend;
+    use crate::integration_test_support::{ensure_clean_test_db, test_db_url};
+    use sqlx::postgres::PgPoolOptions;
+
+    /// #193: a start on another storage only said "could not confirm
+    /// readability". The table is shared with other tests, so the sample is
+    /// pinned to our row by its date.
+    #[tokio::test]
+    async fn known_content_that_is_not_in_the_storage_is_reported() {
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&test_db_url())
+            .await
+            .expect("connect to test DB");
+        ensure_clean_test_db(&pool).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let local = LocalBlobBackend::new(&dir.path().join("blobs"));
+        local.initialize().await.expect("init backend");
+        let backend: Arc<dyn BlobStorageBackend> = Arc::new(local);
+
+        // A run that was killed may have left its row.
+        sqlx::query(
+            "DELETE FROM storage.blobs WHERE created_at < '1950-01-01' OR created_at > '8000-01-01'",
+        )
+        .execute(&pool)
+        .await
+        .expect("clean up");
+        for (date, content) in [("1900-01-01", "oldest"), ("9000-01-01", "newest")] {
+            let content = format!("{content} {}", uuid::Uuid::new_v4());
+            let hash = blake3::hash(content.as_bytes()).to_hex().to_string();
+            sqlx::query(
+                "INSERT INTO storage.blobs (hash, size, ref_count, created_at)
+                 VALUES ($1, $2, 1, $3::timestamptz)",
+            )
+            .bind(&hash)
+            .bind(content.len() as i64)
+            .bind(date)
+            .execute(&pool)
+            .await
+            .expect("seed blob");
+
+            let absent = probe_key_coverage(&backend, &pool, 1).await;
+            backend
+                .put_blob_from_bytes(&hash, content.into())
+                .await
+                .expect("store");
+            let stored = probe_key_coverage(&backend, &pool, 1).await;
+            sqlx::query("DELETE FROM storage.blobs WHERE hash = $1")
+                .bind(&hash)
+                .execute(&pool)
+                .await
+                .expect("cleanup");
+
+            let lists = |probe: &KeyProbe| matches!(probe, KeyProbe::ContentMissing { hashes, .. } if hashes.contains(&hash));
+            assert!(lists(&absent), "{date}: {absent:?}");
+            assert!(!lists(&stored), "{date}: {stored:?}");
+        }
     }
 }
