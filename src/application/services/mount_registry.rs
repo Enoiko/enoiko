@@ -253,28 +253,29 @@ mod tests {
         assert_eq!(cfg.mount_path, "Personal/Media");
     }
 
+    /// A disk that is missing at boot dropped the mount, so its folder became
+    /// a plain one that took uploads into native storage.
     #[tokio::test]
-    async fn reload_skips_mount_whose_provider_fails_to_build() {
+    async fn reload_keeps_a_mount_whose_directory_is_missing() {
         let mount_id = Uuid::new_v4();
-        // Point at a path that doesn't exist → the factory errors.
+        let mut broken = record(Uuid::new_v4(), Uuid::new_v4(), "P/Broken", Path::new("/x"));
+        broken.kind = "unknown".to_string();
         let repo = FakeRepo {
-            records: vec![ExternalMountRecord {
-                mount_folder_id: mount_id,
-                kind: "local_fs".to_string(),
-                config: serde_json::json!({ "path": "/nonexistent/path/xyz-123" }),
-                name: "Bad".to_string(),
-                owner_id: Uuid::new_v4(),
-                read_only: false,
-                drive_id: Uuid::new_v4(),
-                mount_path: "Personal/Bad".to_string(),
-            }],
+            records: vec![
+                record(
+                    mount_id,
+                    Uuid::new_v4(),
+                    "Personal/Gone",
+                    Path::new("/nonexistent/path/xyz-123"),
+                ),
+                broken.clone(),
+            ],
         };
-        let factory = DefaultMountProviderFactory::new();
         let reg = MountRegistry::empty();
-        reg.reload(&repo, &factory).await;
-        // The bad mount is skipped, not fatal.
-        assert!(reg.is_empty());
-        assert!(!reg.is_mount_root(&mount_id));
+        reg.reload(&repo, &DefaultMountProviderFactory::new()).await;
+        assert!(reg.is_mount_root(&mount_id));
+        // A mount that cannot be built is still skipped, not fatal.
+        assert!(!reg.is_mount_root(&broken.mount_folder_id));
     }
 
     #[tokio::test]

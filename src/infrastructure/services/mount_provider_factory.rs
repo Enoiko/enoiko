@@ -44,12 +44,6 @@ impl MountProviderFactory for DefaultMountProviderFactory {
                     .get("read_only")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                if !std::path::Path::new(path).is_dir() {
-                    return Err(DomainError::internal_error(
-                        "ExternalMount",
-                        format!("mount host path {path} is not an accessible directory"),
-                    ));
-                }
                 let provider = LocalFsMountProvider::new(path, read_only);
                 Ok(Arc::new(provider))
             }
@@ -109,19 +103,5 @@ mod tests {
                 .await,
         );
         assert_eq!(err.kind, ErrorKind::InvalidInput);
-    }
-
-    #[tokio::test]
-    async fn local_fs_nonexistent_path_errors() {
-        let factory = DefaultMountProviderFactory::new();
-        let err = expect_err(
-            factory
-                .build(
-                    "local_fs",
-                    &serde_json::json!({ "path": "/no/such/dir/xyz123" }),
-                )
-                .await,
-        );
-        assert_eq!(err.kind, ErrorKind::InternalError);
     }
 }

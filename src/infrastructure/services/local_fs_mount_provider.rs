@@ -47,7 +47,8 @@ pub struct LocalFsMountProvider {
 }
 
 impl LocalFsMountProvider {
-    /// The directory is not checked here but by [`Self::root`] on each use.
+    /// The directory may be missing: a disk that is not mounted yet at boot
+    /// must not turn the mount into a plain folder.
     pub fn new(path: impl AsRef<Path>, read_only: bool) -> Self {
         Self {
             host_path: path.as_ref().to_path_buf(),
