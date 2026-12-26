@@ -686,6 +686,25 @@ mod failed_lookup_tests {
         f.done().await;
     }
 
+    /// The NextCloud MKCOL looked for folders only. A folder with the name of a
+    /// file won every lookup after that, so the file was out of reach.
+    #[tokio::test]
+    async fn mkcol_does_not_take_the_name_of_a_file() {
+        let f = Fixture::new("lookup_mkcol").await;
+        assert_eq!(f.native(&f.state, "PUT", "%C3%A8", &[], "e").await, 201);
+        let before = f.rows().await;
+        let nc = ["a.txt", "docs", "\u{e8}", "e\u{300}"];
+        for name in nc {
+            assert_eq!(f.nc(&f.state, "MKCOL", name, &[], "").await, 405, "{name}");
+        }
+        for name in ["a.txt", "docs", "%C3%A8", "e%CC%80"] {
+            let made = f.native(&f.state, "MKCOL", name, &[], "").await;
+            assert_eq!(made, 405, "{name}");
+        }
+        assert_eq!(f.rows().await, before);
+        f.done().await;
+    }
+
     /// Enoiko #159: LOCK on a free name creates an empty file of unknown type,
     /// and the PUT that brought the content left it `application/octet-stream`.
     #[tokio::test]
