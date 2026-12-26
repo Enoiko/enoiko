@@ -78,8 +78,8 @@ pub mod path_resolver_service;
 pub mod path_service;
 pub mod pg_acl_engine;
 pub mod pg_queue_notifier;
-#[cfg(feature = "plugins")]
 pub mod pg_tool;
+#[cfg(feature = "plugins")]
 pub mod plugins;
 pub mod recent_recording_hook;
 pub mod restore_service;
