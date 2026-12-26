@@ -214,7 +214,9 @@ fn pdf_creation_date_parsed(path: &Path) -> Option<DateTime<Utc>> {
     // The last one, as everywhere in a PDF: revisions are appended.
     let (number, generation) = find_all(&bytes, b"/Info")
         .filter_map(|at| {
-            let mut tokens = bytes[at + b"/Info".len()..]
+            // Bounded, or a file full of hits is searched once per hit.
+            let after = at + b"/Info".len();
+            let mut tokens = bytes[after..bytes.len().min(after + 64)]
                 .split(|b| b.is_ascii_whitespace())
                 .filter(|token| !token.is_empty());
             Some((ascii_number(tokens.next()?)?, ascii_number(tokens.next()?)?))
@@ -827,6 +829,27 @@ mod tests {
         std::fs::write(&path, objstm_pdf(MAX_PDF_INFLATED_BYTES as usize)).unwrap();
         assert!(std::fs::metadata(&path).unwrap().len() < 1024 * 1024);
         assert_eq!(extract(&path, "application/pdf"), None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Every `/Info` in the file starts a look at what follows, so that look
+    /// has to end: a reference further away than its bound is not one.
+    #[test]
+    fn a_reference_is_only_looked_for_right_behind_its_key() {
+        let path = temp_path("far-reference.pdf");
+        let date_with = |gap: usize| {
+            let mut pdf = format!(
+                "%PDF-1.4\n4 0 obj << /CreationDate (D:20190304102200Z) >> endobj\n/Info{}4 0 R",
+                " ".repeat(gap)
+            );
+            pdf.push_str(&" ".repeat(2 * PDF_SCAN_WINDOW));
+            // Behind the head window, where only the lookup finds the object.
+            pdf.insert_str(9, &" ".repeat(PDF_SCAN_WINDOW));
+            std::fs::write(&path, pdf).unwrap();
+            extract(&path, "application/pdf").map(|d| d.timestamp())
+        };
+        assert_eq!(date_with(1), Some(1_551_694_920));
+        assert_eq!(date_with(1000), None);
         let _ = std::fs::remove_file(&path);
     }
 
