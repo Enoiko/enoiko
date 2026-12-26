@@ -382,6 +382,7 @@ mod tests {
                 authz,
                 Arc::new(FileLifecycleService::new()),
                 Arc::new(MountRouter::new(Arc::new(MountRegistry::empty()))),
+                None,
             )),
         )
     }
