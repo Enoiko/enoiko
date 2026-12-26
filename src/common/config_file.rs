@@ -886,6 +886,9 @@ mod tests {
         let vars = flatten(&document).expect("example config parses against the schema");
         assert_eq!(vars["OXICLOUD_SERVER_PORT"], "8086");
         assert_eq!(vars["OXICLOUD_STORAGE_local_main_BACKEND"], "local");
+        // The entry was once shipped without the list, and had no effect.
+        let entries = [vars["OXICLOUD_STORAGE_ENTRIES"].as_str()];
+        assert_eq!(unrecognised(vars.keys().cloned(), &entries), []);
     }
 
     /// The table is only useful while it covers what the code reads. Scan the
