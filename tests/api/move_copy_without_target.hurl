@@ -128,14 +128,14 @@ Authorization: Bearer {{editor_token}}
 Content-Type: application/json
 { "folder_id": null }
 
-HTTP 403
+HTTP 400
 
 POST {{base_url}}/api/batch/files/move
 Authorization: Bearer {{editor_token}}
 Content-Type: application/json
 { "file_ids": ["{{file_id}}"] }
 
-HTTP 403
+HTTP 400
 
 PUT {{base_url}}/api/folders/{{dir_id}}/move
 Authorization: Bearer {{editor_token}}
@@ -180,19 +180,17 @@ Content-Type: application/json
 
 HTTP 200
 
+# Not even the owner: the file would show up in no listing.
 PUT {{base_url}}/api/files/{{file_id}}/move
 Authorization: Bearer {{owner_token}}
 Content-Type: application/json
 { "folder_id": null }
 
+HTTP 400
+
+GET {{base_url}}/api/files/{{file_id}}/metadata
+Authorization: Bearer {{owner_token}}
+
 HTTP 200
 [Asserts]
-jsonpath "$.folder_id" == null
-
-# Back into a folder: storage_cleanup_check.sh drains drives folder by folder.
-PUT {{base_url}}/api/files/{{file_id}}/move
-Authorization: Bearer {{owner_token}}
-Content-Type: application/json
-{ "folder_id": "{{root_id}}" }
-
-HTTP 200
+jsonpath "$.folder_id" == {{dir_id}}
