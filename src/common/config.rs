@@ -4515,14 +4515,22 @@ fn value_file_settings(vars: impl Iterator<Item = String>) -> Vec<String> {
 }
 
 /// Name every `OXICLOUD_*` variable that nothing reads: almost always a typo
-/// or a renamed setting. Needs tracing. Looks at names only, never at values.
+/// or a renamed setting. Needs tracing. Logs names only, never values.
 pub fn warn_unrecognised() {
+    use crate::common::config_file;
     let names = env::vars_os().map(|(name, _)| name.to_string_lossy().into_owned());
-    for (name, closest) in crate::common::config_file::unrecognised(names) {
+    let entries = var("OXICLOUD_STORAGE_ENTRIES").unwrap_or_default();
+    let entries: Vec<&str> = entries.split(',').map(str::trim).collect();
+    for (name, closest) in config_file::unrecognised(names, &entries) {
+        let reason = if config_file::is_setting(config_file::setting_of(&name)) {
+            "its entry is not in OXICLOUD_STORAGE_ENTRIES"
+        } else {
+            "not recognised"
+        };
         let hint = closest.map_or(String::new(), |c| format!(". Did you mean {c}?"));
         config_warning(
             "config.unrecognised_variable",
-            &format!("{name} is set but not recognised; it has no effect{hint}"),
+            &format!("{name} is set but {reason}; it has no effect{hint}"),
         );
     }
 }
