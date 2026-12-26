@@ -13684,6 +13684,10 @@ export type DeleteFolderWithTrashErrors = {
      * Folder not found
      */
     404: ApiErrorBody;
+    /**
+     * The root folder of a drive
+     */
+    405: ApiErrorBody;
 };
 
 export type DeleteFolderWithTrashError = DeleteFolderWithTrashErrors[keyof DeleteFolderWithTrashErrors];
@@ -16389,6 +16393,10 @@ export type MoveFolderToTrashData = {
 };
 
 export type MoveFolderToTrashErrors = {
+    /**
+     * The root folder of a drive
+     */
+    405: ApiErrorBody;
     /**
      * Trash feature not enabled
      */
