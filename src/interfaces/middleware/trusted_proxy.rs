@@ -28,14 +28,14 @@ static TRUSTED_CIDRS: OnceLock<Vec<(IpAddr, u8)>> = OnceLock::new();
 
 fn trusted_cidrs() -> &'static [(IpAddr, u8)] {
     TRUSTED_CIDRS.get_or_init(|| {
-        let mut cidrs: Vec<(IpAddr, u8)> = std::env::var("OXICLOUD_TRUST_PROXY_CIDR")
+        let mut cidrs: Vec<(IpAddr, u8)> = crate::common::config::var("OXICLOUD_TRUST_PROXY_CIDR")
             .unwrap_or_default()
             .split(',')
             .filter_map(|s| parse_cidr(s.trim()))
             .collect();
 
         // Backward-compat: OXICLOUD_TRUST_PROXY_HEADERS=true trusts all source IPs.
-        let legacy = std::env::var("OXICLOUD_TRUST_PROXY_HEADERS")
+        let legacy = crate::common::config::var("OXICLOUD_TRUST_PROXY_HEADERS")
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
         if legacy {
