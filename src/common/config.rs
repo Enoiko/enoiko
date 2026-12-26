@@ -4522,8 +4522,10 @@ pub fn warn_unrecognised() {
     let entries = var("OXICLOUD_STORAGE_ENTRIES").unwrap_or_default();
     let entries: Vec<&str> = entries.split(',').map(str::trim).collect();
     for (name, closest) in config_file::unrecognised(names, &entries) {
+        // Not "add it to the list": on a server with files that switches to
+        // another storage, and the files stay behind.
         let reason = if config_file::is_setting(config_file::setting_of(&name)) {
-            "its entry is not in OXICLOUD_STORAGE_ENTRIES"
+            "its storage entry is not in use, see \"Unused storage entries\" in docs/config/env.md"
         } else {
             "not recognised"
         };

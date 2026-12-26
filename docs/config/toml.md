@@ -66,7 +66,7 @@ backend = "local"
 root_dir = "/var/lib/enoiko/blobs"
 ```
 
-sets `OXICLOUD_STORAGE_ENTRIES`, `OXICLOUD_STORAGE_local_main_BACKEND` and `OXICLOUD_STORAGE_local_main_ROOT_DIR`. An entry that is not in `storage_entries` is not used, and the server says so when it starts. The keys allowed inside an entry are `backend`, `root_dir`, `encryption_key`, `s3_*` and `azure_*`, each also with `_file`.
+sets `OXICLOUD_STORAGE_ENTRIES`, `OXICLOUD_STORAGE_local_main_BACKEND` and `OXICLOUD_STORAGE_local_main_ROOT_DIR`. An entry that is not in `storage_entries` is not used, and the server says so when it starts. If the server already has files, read [Unused storage entries](./env.md#unused-storage-entries) before you change the list. The keys allowed inside an entry are `backend`, `root_dir`, `encryption_key`, `s3_*` and `azure_*`, each also with `_file`.
 
 ## Unknown keys stop the boot
 

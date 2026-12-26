@@ -31,6 +31,7 @@ OXICLOUD_STORAGE_s3_prod_S3_SECRET_KEY=…
 A few things to know:
 
 - The first entry in `OXICLOUD_STORAGE_ENTRIES` is used on first boot if you haven't picked one from the admin panel yet.
+- If the server already has files, the first entry must be the storage they are in. See [Unused storage entries](/config/env#unused-storage-entries).
 - Names must be short (letters, digits, `_`, `-`), unique, and stable — once you pick a name, keep it.
 - After editing `.env`, **restart the server** so it picks up the new declaration. The declaration is what unlocks the entry in the admin panel — from then on you can switch to it (and move data to it) without another restart.
 - The full list of settings each backend type accepts lives in the [Environment Variables reference](/config/env#storage-entries-multi-entry-recommended).
