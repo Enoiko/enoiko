@@ -9,6 +9,8 @@
 
 use std::io::{self, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -21,7 +23,7 @@ use crate::application::ports::blob_storage_ports::BlobStream;
 use crate::application::ports::external_mount_ports::{
     ExternalMountProvider, MountByteStream, MountCaps, MountEntry, MountStat,
 };
-use crate::domain::errors::DomainError;
+use crate::domain::errors::{DomainError, ErrorKind};
 use crate::domain::services::external_mount_id::NodeId;
 use crate::domain::services::path_service::validate_storage_name;
 
@@ -35,6 +37,10 @@ const MAX_DIR_ENTRIES: usize = 50_000;
 pub struct LocalFsMountProvider {
     /// Configured path of the mount root; [`Self::root`] resolves it.
     host_path: PathBuf,
+    /// Canonical root of the first successful lookup.
+    pinned: OnceLock<PathBuf>,
+    /// The last lookup of the root failed; keeps the log to one line.
+    gone: AtomicBool,
     /// Whether mutations are refused.
     read_only: bool,
 }
@@ -44,30 +50,61 @@ impl LocalFsMountProvider {
     pub fn new(path: impl AsRef<Path>, read_only: bool) -> Self {
         Self {
             host_path: path.as_ref().to_path_buf(),
+            pinned: OnceLock::new(),
+            gone: AtomicBool::new(false),
             read_only,
         }
     }
 
     /// Canonical mount root, looked up per operation so that a disk that went
-    /// away is a temporary error and works again once it is back.
+    /// away is a temporary error and works again once it is back. A path that
+    /// now leads elsewhere is refused, or a swapped symlink would move the
+    /// containment anchor.
     async fn root(&self) -> Result<PathBuf, DomainError> {
-        let gone = |reason: String| {
-            tracing::warn!(
+        let found = match tokio::fs::canonicalize(&self.host_path).await {
+            Ok(root) => tokio::fs::metadata(&root).await.map(|m| (root, m.is_dir())),
+            Err(e) => Err(e),
+        };
+        let reason = match found {
+            Ok((root, true)) if *self.pinned.get_or_init(|| root.clone()) == root => {
+                if self.gone.swap(false, Ordering::Relaxed) {
+                    tracing::info!(
+                        target: "oxicloud::external_mounts",
+                        "mount host path {} is available again",
+                        self.host_path.display()
+                    );
+                }
+                return Ok(root);
+            }
+            Ok((_, true)) => "it leads to another directory than before".to_string(),
+            Ok((_, false)) => "not a directory".to_string(),
+            Err(e) => e.to_string(),
+        };
+        // Once per outage, sync clients keep asking.
+        if !self.gone.swap(true, Ordering::Relaxed) {
+            tracing::error!(
                 target: "oxicloud::external_mounts",
-                "mount host path {} is not available: {reason}",
+                "mount host path {} is not available, the mount answers 503: {reason}",
                 self.host_path.display()
             );
-            // The host path stays in the log.
-            DomainError::transient_backend("ExternalMount", "the mount is not available")
-        };
-        let root = tokio::fs::canonicalize(&self.host_path)
-            .await
-            .map_err(|e| gone(e.to_string()))?;
-        match tokio::fs::metadata(&root).await {
-            Ok(meta) if meta.is_dir() => Ok(root),
-            Ok(_) => Err(gone("not a directory".into())),
-            Err(e) => Err(gone(e.to_string())),
         }
+        // The host path stays in the log.
+        Err(DomainError::transient_backend(
+            "ExternalMount",
+            "the mount is not available",
+        ))
+    }
+
+    /// [`map_io_err`] for lookups: "not found" counts only while the root is
+    /// there, the disk may have gone since the last look.
+    async fn lookup_err(&self, e: io::Error, relpath: &str) -> DomainError {
+        let err = map_io_err(e, relpath);
+        if err.kind == ErrorKind::NotFound
+            && let Err(gone) = self.root().await
+        {
+            return gone;
+        }
+        err
     }
 
     /// Lexically join a relative node id onto the host root, rejecting any
@@ -95,13 +132,15 @@ impl LocalFsMountProvider {
     /// Returns the canonical path to use for the actual op (so we never follow
     /// an escaping symlink).
     async fn assert_within(
+        &self,
         root: &Path,
         candidate: &Path,
         relpath: &str,
     ) -> Result<PathBuf, DomainError> {
-        let canonical = tokio::fs::canonicalize(candidate)
-            .await
-            .map_err(|e| map_io_err(e, relpath))?;
+        let canonical = match tokio::fs::canonicalize(candidate).await {
+            Ok(path) => path,
+            Err(e) => return Err(self.lookup_err(e, relpath).await),
+        };
         if !canonical.starts_with(root) {
             // Symlink escape or traversal — treat as not found (anti-enumeration).
             return Err(DomainError::not_found("ExternalMount", relpath));
@@ -113,7 +152,7 @@ impl LocalFsMountProvider {
     async fn resolve_existing(&self, node: &NodeId) -> Result<PathBuf, DomainError> {
         let root = self.root().await?;
         let lexical = Self::lexical_path(&root, node.as_str())?;
-        Self::assert_within(&root, &lexical, node.as_str()).await
+        self.assert_within(&root, &lexical, node.as_str()).await
     }
 
     /// Resolve a parent directory (must exist) to its canonical path, for
@@ -121,7 +160,7 @@ impl LocalFsMountProvider {
     async fn resolve_parent(&self, parent: &NodeId) -> Result<PathBuf, DomainError> {
         let root = self.root().await?;
         let lexical = Self::lexical_path(&root, parent.as_str())?;
-        let canonical = Self::assert_within(&root, &lexical, parent.as_str()).await?;
+        let canonical = self.assert_within(&root, &lexical, parent.as_str()).await?;
         if !canonical.is_dir() {
             return Err(DomainError::not_found("ExternalMount", parent.as_str()));
         }
@@ -146,6 +185,7 @@ impl LocalFsMountProvider {
     /// Real path an upload to `target` lands on. A symlink that stays inside
     /// the mount is written through; an escaping or dangling one is refused.
     async fn resolve_write_target(
+        &self,
         root: &Path,
         target: PathBuf,
         name: &str,
@@ -156,7 +196,7 @@ impl LocalFsMountProvider {
         if !is_link {
             return Ok(target);
         }
-        Self::assert_within(root, &target, name)
+        self.assert_within(root, &target, name)
             .await
             .inspect_err(|_| {
                 tracing::info!(
@@ -273,9 +313,10 @@ impl ExternalMountProvider for LocalFsMountProvider {
         let dir = self.resolve_existing(node_id).await?;
         let parent_rel = node_id.as_str();
 
-        let mut read_dir = tokio::fs::read_dir(&dir)
-            .await
-            .map_err(|e| map_io_err(e, parent_rel))?;
+        let mut read_dir = match tokio::fs::read_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(e) => return Err(self.lookup_err(e, parent_rel).await),
+        };
 
         let mut entries = Vec::new();
         while let Some(dirent) = read_dir
@@ -294,11 +335,13 @@ impl ExternalMountProvider for LocalFsMountProvider {
             // Skip symlinks that escape the mount root (containment check).
             let meta = match dirent.metadata().await {
                 Ok(m) => m,
-                Err(_) => continue,
+                // Deleted since the directory was read.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(map_io_err(e, name)),
             };
             if meta.file_type().is_symlink() {
                 let child_lex = dir.join(name);
-                if Self::assert_within(&root, &child_lex, name).await.is_err() {
+                if self.assert_within(&root, &child_lex, name).await.is_err() {
                     continue;
                 }
             }
@@ -320,14 +363,17 @@ impl ExternalMountProvider for LocalFsMountProvider {
                 ));
             }
         }
+        // A disk that went away while listing must not look like deleted files.
+        self.root().await?;
         Ok(entries)
     }
 
     async fn stat(&self, node_id: &NodeId) -> Result<MountStat, DomainError> {
         let path = self.resolve_existing(node_id).await?;
-        let meta = tokio::fs::metadata(&path)
-            .await
-            .map_err(|e| map_io_err(e, node_id.as_str()))?;
+        let meta = match tokio::fs::metadata(&path).await {
+            Ok(meta) => meta,
+            Err(e) => return Err(self.lookup_err(e, node_id.as_str()).await),
+        };
         Ok(Self::stat_from_meta(
             node_id.clone(),
             node_name(node_id.as_str()),
@@ -341,9 +387,10 @@ impl ExternalMountProvider for LocalFsMountProvider {
         range: Option<(u64, Option<u64>)>,
     ) -> Result<BlobStream, DomainError> {
         let path = self.resolve_existing(node_id).await?;
-        let mut file = tokio::fs::File::open(&path)
-            .await
-            .map_err(|e| map_io_err(e, node_id.as_str()))?;
+        let mut file = match tokio::fs::File::open(&path).await {
+            Ok(file) => file,
+            Err(e) => return Err(self.lookup_err(e, node_id.as_str()).await),
+        };
 
         match range {
             Some((start, end_inclusive)) => {
@@ -393,7 +440,9 @@ impl ExternalMountProvider for LocalFsMountProvider {
         validate_name(name)?;
         let parent_path = self.resolve_parent(parent).await?;
         let root = self.root().await?;
-        let target = Self::resolve_write_target(&root, parent_path.join(name), name).await?;
+        let target = self
+            .resolve_write_target(&root, parent_path.join(name), name)
+            .await?;
 
         // Outside the cleanup below: a refused open must not delete anything.
         let path = target.clone();
@@ -664,11 +713,27 @@ fn parent_relpath(relpath: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::errors::ErrorKind;
     use tempfile::tempdir;
 
     fn provider(dir: &Path) -> LocalFsMountProvider {
         LocalFsMountProvider::new(dir, false)
+    }
+
+    fn dir_link(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        // A junction needs no privilege, unlike a directory symlink.
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
     }
 
     #[tokio::test]
@@ -822,12 +887,39 @@ mod tests {
         assert_eq!(p.stat(&file).await.unwrap().size, 1);
     }
 
+    /// The root was fixed at load. Looked up per request it must not follow a
+    /// swapped link, or the whole mount leads to somebody else's files.
+    #[tokio::test]
+    async fn a_root_that_leads_elsewhere_is_refused() {
+        let dir = tempdir().unwrap();
+        let (a, b, link) = (
+            dir.path().join("a"),
+            dir.path().join("b"),
+            dir.path().join("l"),
+        );
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        std::fs::write(b.join("secret"), b"x").unwrap();
+        dir_link(&a, &link);
+        let p = provider(&link);
+        p.stat(&NodeId::default()).await.unwrap();
+
+        #[cfg(unix)]
+        std::fs::remove_file(&link).unwrap();
+        #[cfg(windows)]
+        std::fs::remove_dir(&link).unwrap();
+        dir_link(&b, &link);
+        let err = p.stat(&NodeId("secret".into())).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::TransientBackend);
+    }
+
     #[tokio::test]
     async fn a_file_as_root_is_refused() {
         let dir = tempdir().unwrap();
         let file = dir.path().join("f");
         std::fs::write(&file, b"x").unwrap();
-        assert!(provider(&file).stat(&NodeId::default()).await.is_err());
+        let err = provider(&file).stat(&NodeId::default()).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::TransientBackend);
     }
 
     #[test]
@@ -1170,20 +1262,7 @@ mod tests {
         std::fs::write(dir.path().join("keep.txt"), b"x").unwrap();
         std::fs::create_dir(dir.path().join("dest")).unwrap();
         let link = dir.path().join("self");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
-        // A junction needs no privilege, unlike a directory symlink.
-        #[cfg(windows)]
-        assert!(
-            std::process::Command::new("cmd")
-                .args(["/c", "mklink", "/J"])
-                .arg(&link)
-                .arg(dir.path())
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
+        dir_link(dir.path(), &link);
 
         let p = provider(dir.path());
         let node = NodeId("self".into());
