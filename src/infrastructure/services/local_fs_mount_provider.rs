@@ -26,6 +26,7 @@ use crate::application::ports::external_mount_ports::{
 use crate::domain::errors::{DomainError, ErrorKind};
 use crate::domain::services::external_mount_id::NodeId;
 use crate::domain::services::path_service::validate_storage_name;
+use crate::infrastructure::services::local_blob_backend::local_io_error;
 
 /// Read buffer size for streamed file reads (mirrors the blob backend).
 const STREAM_CHUNK_SIZE: usize = 256 * 1024;
@@ -280,6 +281,25 @@ fn map_io_err(e: std::io::Error, relpath: &str) -> DomainError {
     }
 }
 
+/// An entry that cannot be read is left out of a listing, or it would make the
+/// folder unusable. A temporary error fails the listing: clients take a missing
+/// entry as deleted.
+fn skip_entry(path: &Path, e: &io::Error) -> Result<(), DomainError> {
+    let err = local_io_error("ExternalMount", "cannot read a directory entry".into(), e);
+    if err.is_transient() {
+        return Err(err);
+    }
+    // Not found: deleted since the directory was read.
+    if err.kind != ErrorKind::NotFound {
+        tracing::warn!(
+            target: "oxicloud::external_mounts",
+            "mount entry {} is left out of the listing: {e}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 /// Convert an optional `SystemTime` to unix seconds (0 when unavailable).
 fn system_time_secs(t: Option<SystemTime>) -> u64 {
     t.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -335,9 +355,10 @@ impl ExternalMountProvider for LocalFsMountProvider {
             // Skip symlinks that escape the mount root (containment check).
             let meta = match dirent.metadata().await {
                 Ok(m) => m,
-                // Deleted since the directory was read.
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(map_io_err(e, name)),
+                Err(e) => {
+                    skip_entry(&dir.join(name), &e)?;
+                    continue;
+                }
             };
             if meta.file_type().is_symlink() {
                 let child_lex = dir.join(name);
@@ -911,6 +932,36 @@ mod tests {
         dir_link(&b, &link);
         let err = p.stat(&NodeId("secret".into())).await.unwrap_err();
         assert_eq!(err.kind, ErrorKind::TransientBackend);
+    }
+
+    #[test]
+    fn only_a_temporary_entry_error_fails_the_listing() {
+        use io::ErrorKind as Io;
+        for (kind, skipped) in [
+            (Io::NotFound, true),
+            (Io::PermissionDenied, true),
+            (Io::InvalidData, true),
+            (Io::StaleNetworkFileHandle, false),
+            (Io::TimedOut, false),
+        ] {
+            let res = skip_entry(Path::new("x"), &kind.into());
+            assert_eq!(res.is_ok(), skipped, "{kind:?}");
+            assert!(res.err().is_none_or(|e| e.is_transient()), "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_broken_link_is_left_out_of_the_listing() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        dir_link(&target, &dir.path().join("broken"));
+        std::fs::remove_dir(&target).unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"x").unwrap();
+
+        let entries = provider(dir.path()).list_dir(&NodeId::default()).await;
+        let names: Vec<_> = entries.unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["a.txt"]);
     }
 
     #[tokio::test]
