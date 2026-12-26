@@ -1344,7 +1344,7 @@ jobs:
         env:
           BUILD_TARGET: release
 
-      # WebDAV URL-scheme variant: `OXICLOUD_WEBDAV_DRIVE_PATH=""`
+      # WebDAV URL-scheme variant: `OXICLOUD_WEBDAV_DRIVE_LISTING_PREFIX=""`
       # (drive listing at `/webdav/`, no `@drive` sigil). Runs a
       # separately-configured server on its own port so the default
       # WebDAV suite above stays on the `"@drive"` back-compat config.
