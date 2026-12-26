@@ -100,13 +100,13 @@
 //! denominator (backend count ≈ blob count on a healthy install;
 //! deviation IS the finding).
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
 
 use crate::domain::errors::DomainError;
-use crate::infrastructure::scheduler::{JobLock, NO_LOCK};
+use crate::infrastructure::scheduler::{Access, JobLock, NO_LOCK};
 use sqlx::PgPool;
 
 use crate::application::ports::blob_storage_ports::BlobStorageBackend;
@@ -115,6 +115,7 @@ use crate::infrastructure::scheduler::{
     RunOutcome, RunStatus, record_or_log,
 };
 use crate::infrastructure::services::blob_diagnostics::affected_files;
+use crate::infrastructure::services::swappable_blob_backend::SwappableBlobBackend;
 
 pub const BACKEND_CONSISTENCY_JOB_NAME: &str = "backend_consistency";
 
@@ -126,6 +127,10 @@ pub const BACKEND_CONSISTENCY_JOB_NAME: &str = "backend_consistency";
 /// Defined here rather than in `blobs_consistency`, which no longer
 /// touches a backend and so has no entry to scope.
 pub const PROBED_STORAGE_PARAM: &str = "probed_storage";
+
+/// `params` key for the entry that was active when an unscoped run started.
+/// A migration cutover in between makes the run invalid (#49).
+const ACTIVE_ENTRY_PARAM: &str = "active_entry";
 
 /// Batch size for backend enumeration + DB probe. 500 amortises the DB
 /// round-trip; larger batches on S3 hit ListObjectsV2's per-request
@@ -170,8 +175,11 @@ pub struct BackendConsistencyCheck {
     /// Default backend to enumerate when `args.storage` is `None` —
     /// the live LIVE backend, injected at DI. `?storage=<name>`
     /// swaps in a fresh backend for the named entry (via
-    /// [`build_entry_backend`]).
-    backend: Arc<dyn BlobStorageBackend>,
+    /// [`build_entry_backend`]). Typed, so a run can pin one backend and
+    /// notice a cutover.
+    live: Arc<SwappableBlobBackend>,
+    /// Name of the entry behind `live`, updated by the cutover.
+    active_backend_name: Arc<RwLock<String>>,
     /// Snapshot of `AppConfig.storage_entries` for `?storage=<name>`
     /// resolution. Same rule blobs_consistency uses.
     storage_entries: Vec<crate::common::config::NamedStorageEntry>,
@@ -183,13 +191,15 @@ pub struct BackendConsistencyCheck {
 impl BackendConsistencyCheck {
     pub fn new(
         pool: Arc<PgPool>,
-        backend: Arc<dyn BlobStorageBackend>,
+        live: Arc<SwappableBlobBackend>,
+        active_backend_name: Arc<RwLock<String>>,
         storage_entries: Vec<crate::common::config::NamedStorageEntry>,
         storage_path_fallback: std::path::PathBuf,
     ) -> Self {
         Self {
             pool,
-            backend,
+            live,
+            active_backend_name,
             storage_entries,
             storage_path_fallback,
         }
@@ -209,12 +219,18 @@ impl BackendConsistencyCheck {
 
 #[async_trait]
 impl RecoverableJobHandler for BackendConsistencyCheck {
-    /// Nothing. Read-only, and a concurrent rewrite is never observed
-    /// half-written: the backends replace objects atomically, so a reader
-    /// sees either the old bytes or the new ones and both hash to the same
-    /// content address.
-    fn locks(&self, _args: &JobRunArgs) -> &'static [JobLock] {
-        NO_LOCK
+    /// Shared: it reads the whole active backend. This only keeps a sweep
+    /// from starting under a migration; one that starts later is caught by
+    /// the cutover check in `run_resumable` (#49).
+    ///
+    /// Nothing for `?storage=<name>`: a cutover does not move a named entry,
+    /// and auditing either side of a paused migration is what it is for.
+    fn locks(&self, args: &JobRunArgs) -> &'static [JobLock] {
+        if args.get_str("storage").is_some() {
+            NO_LOCK
+        } else {
+            &[JobLock::BackendBytes(Access::Shared)]
+        }
     }
     fn name(&self) -> &str {
         BACKEND_CONSISTENCY_JOB_NAME
@@ -390,7 +406,8 @@ impl RecoverableJobHandler for BackendConsistencyCheck {
         };
 
         let backend: Arc<dyn BlobStorageBackend> = match &probed_storage {
-            None => self.backend.clone(),
+            // Pinned, so one page never mixes two backends.
+            None => self.live.current(),
             Some(name) => match self.storage_entries.iter().find(|e| &e.name == name) {
                 Some(entry) => crate::infrastructure::services::entry_backend::build_entry_backend(
                     entry,
@@ -415,6 +432,49 @@ impl RecoverableJobHandler for BackendConsistencyCheck {
                 }
             },
         };
+        // Read after `backend` is pinned: a cutover swaps first and renames
+        // second, so a mismatch between the two cannot go unnoticed.
+        let started_on = if probed_storage.is_some() {
+            None
+        } else {
+            let active = self.active_entry();
+            if resume_cursor.is_none() {
+                if let Err(e) = store.set_string_param(ACTIVE_ENTRY_PARAM, &active).await {
+                    return RunOutcome::Failed {
+                        message: format!("failed to persist {ACTIVE_ENTRY_PARAM} to params: {e}"),
+                    };
+                }
+            } else {
+                match store.get_string_param(ACTIVE_ENTRY_PARAM).await {
+                    Ok(Some(started)) if started == active => {}
+                    Ok(Some(started)) => return backend_changed(store, &started, &active),
+                    // Paused before the entry was recorded. Its first half may
+                    // describe another backend, so do not continue it.
+                    Ok(None) => {
+                        return RunOutcome::Failed {
+                            message: "this run did not record which storage entry it started \
+                                      on, so it cannot be continued safely — run again"
+                                .to_string(),
+                        };
+                    }
+                    Err(e) => {
+                        return RunOutcome::Failed {
+                            message: format!("read {ACTIVE_ENTRY_PARAM} from params: {e}"),
+                        };
+                    }
+                }
+            }
+            Some(active)
+        };
+        // The pointer catches a swap away and back, the name a run that
+        // started between the swap and the rename.
+        let cutover_refusal = || {
+            let started = started_on.as_deref()?;
+            let active = self.active_entry();
+            (active != started || !Arc::ptr_eq(&backend, &self.live.current()))
+                .then(|| backend_changed(store, started, &active))
+        };
+
         if let Err(e) = backend.initialize().await {
             // Nothing has been scanned yet, so there is no cursor to keep
             // — but the distinction still matters: an unreachable endpoint
@@ -607,6 +667,10 @@ impl RecoverableJobHandler for BackendConsistencyCheck {
                 }
             };
 
+            if let Some(refusal) = cutover_refusal() {
+                return refusal;
+            }
+
             let grace_cutoff = Utc::now() - CREATE_GRACE;
 
             // Non-canonical files in the blob namespace — sidecars,
@@ -643,6 +707,9 @@ impl RecoverableJobHandler for BackendConsistencyCheck {
                 // Nothing more to enumerate. Empty-blobs batches
                 // with unknowns still emitted above are fine — we
                 // fall through to completion.
+                if let Some(refusal) = cutover_refusal() {
+                    return refusal;
+                }
                 tracing::info!(
                     target: "oxicloud::consistency",
                     event = "backend_consistency.completed",
@@ -712,6 +779,12 @@ impl RecoverableJobHandler for BackendConsistencyCheck {
                     };
                 }
             };
+
+            // Again after the DB read: rows written since the cutover have
+            // their bytes on the new backend and would look lost here.
+            if let Some(refusal) = cutover_refusal() {
+                return refusal;
+            }
 
             // The two pages cover different ranges, so only the overlap can
             // be judged. Beyond `horizon` a hash missing from one side may
@@ -1039,6 +1112,9 @@ impl RecoverableJobHandler for BackendConsistencyCheck {
 
             // Both sides drained → the sweep is complete.
             if cursor.is_none() {
+                if let Some(refusal) = cutover_refusal() {
+                    return refusal;
+                }
                 tracing::info!(
                     target: "oxicloud::consistency",
                     event = "backend_consistency.completed",
@@ -1074,7 +1150,32 @@ impl RecoverableJobHandler for BackendConsistencyCheck {
     }
 }
 
+/// The outcome of a run that met a cutover: failed, never a clean finish.
+fn backend_changed(store: &dyn JobStore, started: &str, active: &str) -> RunOutcome {
+    tracing::warn!(
+        target: "oxicloud::consistency",
+        event = "backend_consistency.backend_changed",
+        run_id = %store.run_id(),
+        started_on = %started,
+        active = %active,
+        "active storage backend changed under the sweep; failing the run"
+    );
+    RunOutcome::Failed {
+        message: format!(
+            "the active storage backend changed during this sweep (started on `{started}`, \
+             active now: `{active}`), so it covered neither completely — run again"
+        ),
+    }
+}
+
 impl BackendConsistencyCheck {
+    fn active_entry(&self) -> String {
+        self.active_backend_name
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Deep-mode per-blob verification. Reads the blob back, re-hashes it,
     /// and records what it finds. Returns the number of findings recorded
     /// (0 or 1) so the caller's counter stays the single tally.
@@ -1228,4 +1329,382 @@ async fn recompute_hash(
     }
 
     Ok(hasher.finalize().to_hex().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infrastructure::services::local_blob_backend::LocalBlobBackend;
+
+    /// #49: the live sweep walks the active backend, so it must defer under
+    /// a migration. A `?storage=` sweep is how either side of that migration
+    /// gets audited, so it must not.
+    #[tokio::test]
+    async fn only_the_live_sweep_takes_a_shared_hold() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let check = BackendConsistencyCheck::new(
+            Arc::new(
+                sqlx::pool::PoolOptions::<sqlx::Postgres>::new()
+                    .connect_lazy("postgres://invalid/invalid")
+                    .expect("lazy pool never connects"),
+            ),
+            Arc::new(SwappableBlobBackend::new(Arc::new(LocalBlobBackend::new(
+                dir.path(),
+            )))),
+            Arc::new(RwLock::new("entry_a".to_string())),
+            Vec::new(),
+            dir.path().to_path_buf(),
+        );
+        assert_eq!(
+            check.locks(&JobRunArgs::default()),
+            &[JobLock::BackendBytes(Access::Shared)]
+        );
+        assert_eq!(
+            check.locks(&JobRunArgs::with_string("storage", "entry_b".to_string())),
+            NO_LOCK
+        );
+    }
+}
+
+/// #49: a migration cutover under a live sweep used to finish as a clean run
+/// that had checked half of each backend, and could report `data_loss` for
+/// blobs that were fine.
+#[cfg(feature = "integration_tests")]
+#[allow(dead_code, unused_imports)]
+mod integration_tests {
+    use super::*;
+    use crate::application::ports::blob_storage_ports::{
+        BackendBlobEntry, BackendUnknownEntry, BlobListPage, BlobStream, BoxFut,
+        StorageHealthStatus,
+    };
+    use crate::common::config::{NamedStorageEntry, StorageBackendType};
+    use crate::infrastructure::scheduler::{OpenedRun, PgJobStoreProvider};
+    use bytes::Bytes;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum When {
+        /// Page already read, not yet returned to the sweep.
+        Listing,
+        /// The sweep names the backend, which it does only for a finding.
+        Finding,
+    }
+
+    type Hook = (When, Box<dyn FnOnce() + Send>);
+
+    /// Serves a fixed listing and runs one hook at a chosen moment.
+    #[derive(Default)]
+    struct FakeBackend {
+        hashes: Vec<String>,
+        unknowns: Vec<String>,
+        hook: Mutex<Option<Hook>>,
+    }
+
+    impl FakeBackend {
+        fn fire(&self, now: When) {
+            let due = {
+                let mut slot = self.hook.lock().unwrap();
+                match slot.as_ref() {
+                    Some((when, _)) if *when == now => slot.take(),
+                    _ => None,
+                }
+            };
+            if let Some((_, hook)) = due {
+                hook();
+            }
+        }
+    }
+
+    fn unused<T>() -> BoxFut<'static, Result<T, DomainError>> {
+        Box::pin(async { Err(DomainError::internal_error("FakeBackend", "not used")) })
+    }
+
+    impl BlobStorageBackend for FakeBackend {
+        fn initialize(&self) -> BoxFut<'_, Result<(), DomainError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn put_blob(&self, _: &str, _: &Path) -> BoxFut<'_, Result<u64, DomainError>> {
+            unused()
+        }
+        fn put_blob_from_bytes(&self, _: &str, _: Bytes) -> BoxFut<'_, Result<u64, DomainError>> {
+            unused()
+        }
+        fn get_blob_stream(&self, _: &str) -> BoxFut<'_, Result<BlobStream, DomainError>> {
+            unused()
+        }
+        fn get_blob_range_stream(
+            &self,
+            _: &str,
+            _: u64,
+            _: Option<u64>,
+        ) -> BoxFut<'_, Result<BlobStream, DomainError>> {
+            unused()
+        }
+        fn delete_blob(&self, _: &str) -> BoxFut<'_, Result<(), DomainError>> {
+            unused()
+        }
+        fn blob_exists(&self, _: &str) -> BoxFut<'_, Result<bool, DomainError>> {
+            unused()
+        }
+        fn blob_size(&self, _: &str) -> BoxFut<'_, Result<u64, DomainError>> {
+            unused()
+        }
+        fn health_check(&self) -> BoxFut<'_, Result<StorageHealthStatus, DomainError>> {
+            unused()
+        }
+        fn backend_type(&self) -> &'static str {
+            self.fire(When::Finding);
+            "fake"
+        }
+        fn local_blob_path(&self, _: &str) -> Option<PathBuf> {
+            None
+        }
+        fn list_blob_hashes(
+            &self,
+            cursor: Option<String>,
+            _: usize,
+        ) -> BoxFut<'_, Result<BlobListPage, DomainError>> {
+            let page = BlobListPage {
+                blobs: self
+                    .hashes
+                    .iter()
+                    .filter(|h| cursor.as_ref().is_none_or(|c| *h > c))
+                    .map(|h| BackendBlobEntry {
+                        hash: h.clone(),
+                        mtime: None,
+                    })
+                    .collect(),
+                unknowns: self
+                    .unknowns
+                    .iter()
+                    .map(|p| BackendUnknownEntry {
+                        path: p.clone(),
+                        mtime: None,
+                    })
+                    .collect(),
+                next_cursor: None,
+            };
+            self.fire(When::Listing);
+            Box::pin(async move { Ok(page) })
+        }
+    }
+
+    struct Fixture {
+        pool: Arc<PgPool>,
+        job: String,
+        store: Arc<dyn JobStore>,
+        live: Arc<SwappableBlobBackend>,
+        active: Arc<RwLock<String>>,
+        check: BackendConsistencyCheck,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        /// A sweep over `a`, the backend of `entry_a`. The run row uses its
+        /// own job name: only one run per name may be active in the shared DB.
+        async fn new(tag: &str, a: Arc<FakeBackend>) -> Self {
+            let pool = Arc::new(
+                PgPool::connect(&crate::integration_test_support::test_db_url())
+                    .await
+                    .expect("connect to test DB — run tests/common/spawn-db.sh first"),
+            );
+            let job = format!("test_cutover_{tag}");
+            sqlx::query("DELETE FROM jobs.recoverable_runs WHERE job_name = $1")
+                .bind(&job)
+                .execute(pool.as_ref())
+                .await
+                .expect("clear old runs");
+            let OpenedRun::Fresh { store } = PgJobStoreProvider::new(pool.clone())
+                .open_or_start(&job, false)
+                .await
+                .expect("open run")
+            else {
+                panic!("expected a fresh run");
+            };
+            let dir = tempfile::tempdir().expect("tempdir");
+            let live = Arc::new(SwappableBlobBackend::new(a));
+            let active = Arc::new(RwLock::new("entry_a".to_string()));
+            let entry_b = NamedStorageEntry {
+                name: "entry_b".to_string(),
+                backend: StorageBackendType::Local,
+                root_dir: Some(dir.path().display().to_string()),
+                s3: None,
+                azure: None,
+                encryption: None,
+            };
+            let check = BackendConsistencyCheck::new(
+                pool.clone(),
+                live.clone(),
+                active.clone(),
+                vec![entry_b],
+                dir.path().to_path_buf(),
+            );
+            Self {
+                pool,
+                job,
+                store,
+                live,
+                active,
+                check,
+                _dir: dir,
+            }
+        }
+
+        /// What `backend_migration` does at the end: swap, then rename.
+        fn cutover(&self, names: &'static [&'static str]) -> Box<dyn FnOnce() + Send> {
+            let (live, active) = (self.live.clone(), self.active.clone());
+            Box::new(move || {
+                for name in names {
+                    live.swap(Arc::new(FakeBackend::default()));
+                    *active.write().unwrap() = name.to_string();
+                }
+            })
+        }
+
+        async fn run(&self, args: &JobRunArgs, cursor: Option<&str>) -> RunOutcome {
+            self.check
+                .run_resumable(
+                    self.store.as_ref(),
+                    args,
+                    cursor.map(|c| c.as_bytes().to_vec()),
+                )
+                .await
+        }
+
+        async fn findings_for(&self, hash: &str) -> i64 {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM jobs.run_findings
+                  WHERE run_id = $1 AND detail->>'hash' = $2",
+            )
+            .bind(self.store.run_id())
+            .bind(hash)
+            .fetch_one(self.pool.as_ref())
+            .await
+            .expect("count findings")
+        }
+
+        async fn done(self) {
+            let _ = sqlx::query("DELETE FROM jobs.recoverable_runs WHERE job_name = $1")
+                .bind(&self.job)
+                .execute(self.pool.as_ref())
+                .await;
+        }
+    }
+
+    fn assert_refused(outcome: &RunOutcome) {
+        match outcome {
+            RunOutcome::Failed { message } => assert!(
+                message.contains("run again"),
+                "failed for another reason: {message}"
+            ),
+            other => panic!("a sweep over two backends must fail, got {other:?}"),
+        }
+    }
+
+    /// Whether an empty backend passes is not what these tests are about.
+    fn assert_not_refused(outcome: &RunOutcome) {
+        if let RunOutcome::Failed { message } = outcome {
+            assert!(!message.contains("run again"), "{message}");
+        }
+    }
+
+    /// Sorts before every real hash, so it is always in the first page.
+    fn low_hash(tag: &str) -> String {
+        format!("{tag:0>64}")
+    }
+
+    #[tokio::test]
+    async fn cutover_while_a_page_is_fetched_fails_the_sweep() {
+        let a = Arc::new(FakeBackend::default());
+        let fx = Fixture::new("page", a.clone()).await;
+        *a.hook.lock().unwrap() = Some((When::Listing, fx.cutover(&["entry_b"])));
+        assert_refused(&fx.run(&JobRunArgs::default(), None).await);
+        fx.done().await;
+    }
+
+    /// The name matches again after A -> B -> A, the backend does not.
+    #[tokio::test]
+    async fn cutover_away_and_back_fails_the_sweep() {
+        let a = Arc::new(FakeBackend::default());
+        let fx = Fixture::new("aba", a.clone()).await;
+        *a.hook.lock().unwrap() = Some((When::Listing, fx.cutover(&["entry_b", "entry_a"])));
+        assert_refused(&fx.run(&JobRunArgs::default(), None).await);
+        fx.done().await;
+    }
+
+    /// The page is from the old backend, the rows are read after the cutover:
+    /// a blob uploaded to the new one looked lost.
+    #[tokio::test]
+    async fn cutover_between_page_and_rows_records_no_false_loss() {
+        let uploaded = low_hash("49a1");
+        let a = Arc::new(FakeBackend {
+            hashes: vec![low_hash("49a2")],
+            unknowns: vec!["stray".to_string()],
+            ..Default::default()
+        });
+        let fx = Fixture::new("rows", a.clone()).await;
+        sqlx::query(
+            "INSERT INTO storage.blobs (hash, size, ref_count) VALUES ($1, 1, 1)
+             ON CONFLICT (hash) DO NOTHING",
+        )
+        .bind(&uploaded)
+        .execute(fx.pool.as_ref())
+        .await
+        .expect("seed row");
+        *a.hook.lock().unwrap() = Some((When::Finding, fx.cutover(&["entry_b"])));
+
+        let outcome = fx.run(&JobRunArgs::default(), None).await;
+        let false_losses = fx.findings_for(&uploaded).await;
+        sqlx::query("DELETE FROM storage.blobs WHERE hash = $1")
+            .bind(&uploaded)
+            .execute(fx.pool.as_ref())
+            .await
+            .expect("remove row");
+        assert_eq!(false_losses, 0, "the blob is on the new backend");
+        assert_refused(&outcome);
+        fx.done().await;
+    }
+
+    #[tokio::test]
+    async fn cutover_during_the_last_page_is_not_a_clean_finish() {
+        let a = Arc::new(FakeBackend {
+            hashes: vec![low_hash("49b1")],
+            ..Default::default()
+        });
+        let fx = Fixture::new("last", a.clone()).await;
+        *a.hook.lock().unwrap() = Some((When::Finding, fx.cutover(&["entry_b"])));
+        assert_refused(&fx.run(&JobRunArgs::default(), None).await);
+        fx.done().await;
+    }
+
+    #[tokio::test]
+    async fn resume_continues_only_on_the_backend_it_started_on() {
+        let fx = Fixture::new("resume", Arc::new(FakeBackend::default())).await;
+        let args = JobRunArgs::default();
+        assert_not_refused(&fx.run(&args, None).await);
+        assert_not_refused(&fx.run(&args, Some("ff")).await);
+        fx.cutover(&["entry_b"])();
+        assert_refused(&fx.run(&args, Some("ff")).await);
+        fx.done().await;
+    }
+
+    /// Paused by a version that did not record the entry: nobody can tell
+    /// what its first half covered.
+    #[tokio::test]
+    async fn resume_without_a_recorded_entry_fails() {
+        let fx = Fixture::new("legacy", Arc::new(FakeBackend::default())).await;
+        assert_refused(&fx.run(&JobRunArgs::default(), Some("ff")).await);
+        fx.done().await;
+    }
+
+    #[tokio::test]
+    async fn a_named_sweep_ignores_a_cutover() {
+        let fx = Fixture::new("named", Arc::new(FakeBackend::default())).await;
+        let args = JobRunArgs::with_string("storage", "entry_b".to_string());
+        assert_not_refused(&fx.run(&args, None).await);
+        fx.cutover(&["entry_b"])();
+        assert_not_refused(&fx.run(&args, Some("ff")).await);
+        fx.done().await;
+    }
 }
