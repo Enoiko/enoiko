@@ -517,7 +517,7 @@ impl DeltaUploadService {
         if self
             .dedup
             .user_owns_blob_reference(&request.file_hash, &caller_id.to_string())
-            .await
+            .await?
             && let Some(metadata) = self.dedup.get_blob_metadata(&request.file_hash).await
         {
             self.dedup.add_reference(&request.file_hash).await?;
@@ -697,7 +697,7 @@ impl DeltaUploadService {
         if !self
             .dedup
             .user_owns_blob_reference(&file_hash, &caller_id.to_string())
-            .await
+            .await?
         {
             // Read permission without ownership (e.g. a grant): the delta
             // surface is owner-scoped — the regular download endpoints

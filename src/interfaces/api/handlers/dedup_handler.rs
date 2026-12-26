@@ -277,11 +277,13 @@ impl DedupHandler {
             return Self::not_found_json();
         }
 
-        let user_has_it = dedup
+        match dedup
             .user_owns_blob_reference(&hash, &auth_user.id.to_string())
-            .await;
-        if !user_has_it {
-            return Self::not_found_json();
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return Self::not_found_json(),
+            Err(e) => return AppError::from(e).into_response(),
         }
 
         // Owner confirmed — fetch size from the blob metadata row.
@@ -547,11 +549,13 @@ impl DedupHandler {
         }
 
         // Verify the user owns at least one file referencing this blob
-        if !dedup
+        match dedup
             .user_owns_blob_reference(&hash, &auth_user.id.to_string())
             .await
         {
-            return blob_not_found();
+            Ok(true) => {}
+            Ok(false) => return blob_not_found(),
+            Err(e) => return AppError::from(e).into_response(),
         }
 
         blob_content_response(dedup, &hash).await
@@ -777,6 +781,15 @@ mod tests {
         // No cached manifest: the size lookup hits the unreachable database.
         let size = blob_content_response(&BlobHandler::new_stub(), &"b2".repeat(32)).await;
         assert_eq!(size.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// The check in front of it said "not yours" when the database was down.
+    #[tokio::test]
+    async fn ownership_lookup_failure_is_not_a_no() {
+        let owns = BlobHandler::new_stub()
+            .user_owns_blob_reference(&"b2".repeat(32), &uuid::Uuid::new_v4().to_string())
+            .await;
+        assert!(owns.is_err());
     }
 
     #[tokio::test]

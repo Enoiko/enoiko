@@ -235,7 +235,7 @@ impl FileUploadService {
         // ── Ownership: only blobs the caller can already read ────
         if !dedup
             .user_owns_blob_reference(hash, &caller_id.to_string())
-            .await
+            .await?
         {
             tracing::info!(
                 target: "audit",
@@ -350,7 +350,7 @@ impl FileUploadService {
 
         if !dedup
             .user_owns_blob_reference(hash, &caller_id.to_string())
-            .await
+            .await?
         {
             tracing::info!(
                 target: "audit",

@@ -2746,7 +2746,11 @@ impl BlobHandler {
     /// expand inline via `storage.caller_group_ids($2)`. Viewers /
     /// commenters are excluded — they can't legitimately upload into
     /// a drive, so they can't claim "already-uploaded" via dedup.
-    pub async fn user_owns_blob_reference(&self, hash: &str, user_id: &str) -> bool {
+    pub async fn user_owns_blob_reference(
+        &self,
+        hash: &str,
+        user_id: &str,
+    ) -> Result<bool, DomainError> {
         sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(
                 SELECT 1
@@ -2770,7 +2774,7 @@ impl BlobHandler {
         .bind(user_id)
         .fetch_one(self.pool.as_ref())
         .await
-        .unwrap_or(false)
+        .map_err(|e| DomainError::internal_error("Blob", format!("ownership lookup failed: {e}")))
     }
 
     /// Batch variant of [`Self::user_owns_blob_reference`]: given candidate
