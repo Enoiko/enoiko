@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -1067,12 +1068,6 @@ pub const LEGACY_STORAGE_BACKEND_VARS: &[&str] = &[
     "OXICLOUD_AZURE_ENDPOINT_URL",
     "OXICLOUD_STORAGE_ENCRYPTION_ENABLED",
     "OXICLOUD_STORAGE_ENCRYPTION_KEY",
-    // Secret twins: a key given only as a file must not look like "no config".
-    "OXICLOUD_S3_ACCESS_KEY_FILE",
-    "OXICLOUD_S3_SECRET_KEY_FILE",
-    "OXICLOUD_AZURE_ACCOUNT_KEY_FILE",
-    "OXICLOUD_AZURE_SAS_TOKEN_FILE",
-    "OXICLOUD_STORAGE_ENCRYPTION_KEY_FILE",
 ];
 
 /// Parse the multi-entry storage config from env vars.
@@ -1093,9 +1088,12 @@ pub const LEGACY_STORAGE_BACKEND_VARS: &[&str] = &[
 pub fn parse_storage_entries() -> Result<Vec<NamedStorageEntry>, String> {
     let entries_raw = env::var("OXICLOUD_STORAGE_ENTRIES").unwrap_or_default();
     let entries_raw = entries_raw.trim();
-    let legacy_present: Vec<&&str> = LEGACY_STORAGE_BACKEND_VARS
+    // Named as the operator set them: a key given only as a file must not look
+    // like "no config".
+    let legacy_present: Vec<String> = LEGACY_STORAGE_BACKEND_VARS
         .iter()
-        .filter(|v| env::var(v).is_ok())
+        .flat_map(|v| [v.to_string(), format!("{v}_FILE")])
+        .filter(|v| env::var_os(v).is_some())
         .collect();
 
     if entries_raw.is_empty() {
@@ -1116,7 +1114,7 @@ pub fn parse_storage_entries() -> Result<Vec<NamedStorageEntry>, String> {
         // channel. Removal target isn't fixed yet — legacy still
         // works — but the earlier operators start migrating, the
         // less churn when we do pull the plug.
-        let names: Vec<&str> = legacy_present.iter().map(|v| **v).collect();
+        let names = &legacy_present;
         tracing::warn!(
             target: "audit",
             event = "storage.legacy_flat_vars_deprecated",
@@ -1135,7 +1133,7 @@ pub fn parse_storage_entries() -> Result<Vec<NamedStorageEntry>, String> {
         // Cell (Yes, Yes) — fail-fast. Name every legacy var found so
         // the operator sees the exact cleanup list, not a generic
         // "conflict" message.
-        let names: Vec<String> = legacy_present.iter().map(|v| (**v).to_string()).collect();
+        let names = &legacy_present;
         return Err(format!(
             "OXICLOUD_STORAGE_ENTRIES is set, but legacy storage-backend env vars are also \
              present: [{}]. In multi-entry mode these flat vars are ignored — remove them \
@@ -4464,26 +4462,60 @@ fn non_empty_url(var: Result<String, env::VarError>) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// Docker-secrets style `*_FILE` env var support.
-///
-/// Implements the semantics:
-/// - If `NAME_FILE` is set → read file, return contents (trailing `\r\n`/`\n` stripped)
-/// - If `NAME` is set (and `NAME_FILE` is not) → return the value
-/// - If both `NAME` and `NAME_FILE` are set → error (conflict)
-/// - If neither is set → return None
-/// - If `NAME_FILE` points to a missing/unreadable file → error
-///
-/// Returns `Ok(Some(value))` on success, `Ok(None)` if neither var is set,
-/// or `Err(msg)` on conflict or file I/O failure.
+/// Value files above this size are a wrong path, not a setting.
+const MAX_VALUE_FILE_BYTES: u64 = 1024 * 1024;
+
+/// The value of setting `name`, given as `NAME` or as `NAME_FILE`, a path to a
+/// file that holds it. `None` if neither is set; both, or a value that cannot
+/// be read, is an error. The value is never put into the environment: child
+/// processes inherit that.
 fn env_or_file(name: &str) -> Result<Option<String>, String> {
-    env_or_file_with(name, |k| env::var(k).ok())
+    assert_declared(name);
+    env_or_file_with(name, |k| env::var_os(k))
 }
 
-/// True when `name` or its Docker-secrets twin `name_FILE` is set. Use this,
-/// not a bare `env::var(name).is_ok()`, wherever "is this setting pinned by
-/// the environment?" decides precedence (#556).
-pub fn env_or_file_is_set(name: &str) -> bool {
-    env::var(name).is_ok() || env::var(format!("{name}_FILE")).is_ok()
+/// [`env::var`] for settings: every read of an `OXICLOUD_*` setting goes
+/// through here, or its `NAME_FILE` form is silently ignored.
+///
+/// Panics on the errors of [`env_or_file`], which [`check_value_files`] has
+/// reported at the start: a default in their place could open up a server.
+pub fn var(name: impl AsRef<str>) -> Result<String, env::VarError> {
+    env_or_file(name.as_ref())
+        .unwrap_or_else(|e| panic!("{e}"))
+        .ok_or(env::VarError::NotPresent)
+}
+
+/// True when setting `name` is given in either form. Use this or [`var`], not
+/// [`env::var`], wherever "is this setting pinned by the environment?" decides
+/// something (#556).
+pub fn is_set(name: &str) -> bool {
+    assert_declared(name);
+    env::var_os(name).is_some() || env::var_os(format!("{name}_FILE")).is_some()
+}
+
+/// The start checks the files of declared settings only.
+fn assert_declared(name: &str) {
+    debug_assert!(
+        crate::common::config_file::is_setting(name),
+        "declare {name} in config_file::KNOWN"
+    );
+}
+
+/// Read every `NAME_FILE` of a known setting once, before anything else reads
+/// a setting, so that a bad one stops the start with its name and path.
+pub fn check_value_files() -> Result<(), String> {
+    let vars = env::vars_os().filter_map(|(k, _)| k.into_string().ok());
+    for name in value_file_settings(vars) {
+        env_or_file(&name)?;
+    }
+    Ok(())
+}
+
+/// The known settings among `vars` that are given as `NAME_FILE`.
+fn value_file_settings(vars: impl Iterator<Item = String>) -> Vec<String> {
+    vars.filter_map(|var| var.strip_suffix("_FILE").map(str::to_string))
+        .filter(|name| crate::common::config_file::is_setting(name))
+        .collect()
 }
 
 /// Serialises tests that mutate process env (edition 2024: `set_var` is
@@ -4494,23 +4526,59 @@ pub(crate) static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(()
 /// [`env_or_file`] over an injectable lookup, so tests need no `set_var`.
 fn env_or_file_with(
     name: &str,
-    lookup: impl Fn(&str) -> Option<String>,
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<Option<String>, String> {
+    let get = |var: &str| match lookup(var).map(std::ffi::OsString::into_string) {
+        None => Ok(None),
+        Some(Ok(value)) => Ok(Some(value)),
+        Some(Err(_)) => Err(format!("FATAL: {var} is not valid UTF-8.")),
+    };
     let file_var = format!("{name}_FILE");
-    match (lookup(name), lookup(&file_var)) {
+    match (get(name)?, get(&file_var)?) {
         (Some(_), Some(_)) => Err(format!(
             "FATAL: both {name} and {file_var} are set; set only one."
         )),
         (Some(value), None) => Ok(Some(value)),
-        (None, Some(path)) => std::fs::read_to_string(&path)
-            // Strip exactly one trailing line ending; secrets may contain spaces.
-            .map(|c| {
-                let c = c.strip_suffix('\n').unwrap_or(&c);
-                Some(c.strip_suffix('\r').unwrap_or(c).to_string())
-            })
+        (None, Some(path)) => read_value_file(&path)
+            .map(Some)
             .map_err(|e| format!("FATAL: {file_var} points to '{path}' but cannot read it: {e}")),
         (None, None) => Ok(None),
     }
+}
+
+/// Content of a value file without one trailing line ending; values may
+/// contain spaces. An empty file is an error: it is a secret that was not
+/// written yet, and would switch encryption off. So is a byte order mark:
+/// dropping it would change a secret that is in use with it. Kept per path:
+/// some settings are read per request, and a file that is gone by then must
+/// not turn into a default.
+fn read_value_file(path: &str) -> std::io::Result<String> {
+    use std::io::Read;
+    static READ: std::sync::Mutex<BTreeMap<String, String>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    let mut read = READ.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(value) = read.get(path) {
+        return Ok(value.clone());
+    }
+    let mut content = String::new();
+    std::fs::File::open(path)?
+        .take(MAX_VALUE_FILE_BYTES + 1)
+        .read_to_string(&mut content)?;
+    if content.len() as u64 > MAX_VALUE_FILE_BYTES {
+        return Err(std::io::Error::other("larger than 1 MiB"));
+    }
+    if content.starts_with('\u{feff}') {
+        return Err(std::io::Error::other(
+            "it starts with a byte order mark, save it without one",
+        ));
+    }
+    if content.trim().is_empty() {
+        return Err(std::io::Error::other("the file is empty"));
+    }
+    let value = content.strip_suffix('\n').unwrap_or(&content);
+    let value = value.strip_suffix('\r').unwrap_or(value).to_string();
+    read.insert(path.to_string(), value.clone());
+    Ok(value)
 }
 
 impl Default for AppConfig {
@@ -7079,7 +7147,10 @@ mod tests {
         ];
 
         fn wipe_env() {
-            for k in ALL_PARSER_VARS.iter().chain(LEGACY_STORAGE_BACKEND_VARS) {
+            let files = LEGACY_STORAGE_BACKEND_VARS
+                .iter()
+                .map(|v| format!("{v}_FILE"));
+            for k in ALL_PARSER_VARS.iter().map(|v| v.to_string()).chain(files) {
                 // SAFETY: the ENV_GUARD mutex serialises all env
                 // mutation inside this module; the outer test harness
                 // makes no other calls to `set_var`/`remove_var` from
@@ -7227,6 +7298,40 @@ mod tests {
             }
         }
 
+        // An empty key file meant "no encryption", and a changed key makes
+        // every blob unreadable: neither may happen without an error.
+        #[test]
+        fn a_key_file_that_is_empty_or_has_a_bom_stops_the_start() {
+            let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+            let dir = tempfile::tempdir().unwrap();
+            for (tag, content) in [
+                ("empty", String::new()),
+                ("bom", format!("\u{feff}{VALID_KEY_B64}\n")),
+            ] {
+                let file = dir.path().join(tag);
+                std::fs::write(&file, content).unwrap();
+                for (entries, var) in [
+                    ("", "OXICLOUD_STORAGE_ENCRYPTION_KEY_FILE"),
+                    (
+                        "local_main",
+                        "OXICLOUD_STORAGE_local_main_ENCRYPTION_KEY_FILE",
+                    ),
+                ] {
+                    wipe_env();
+                    if !entries.is_empty() {
+                        set("OXICLOUD_STORAGE_ENTRIES", entries);
+                        set("OXICLOUD_STORAGE_local_main_BACKEND", "local");
+                    }
+                    set(var, file.to_str().unwrap());
+                    let result = parse_storage_entries();
+                    unsafe { env::remove_var(var) };
+                    let err = result.expect_err(tag);
+                    assert!(err.contains(var) && !err.contains(VALID_KEY_B64), "{err}");
+                }
+            }
+            wipe_env();
+        }
+
         #[test]
         fn legacy_s3_without_bucket_fails() {
             let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
@@ -7329,6 +7434,7 @@ mod tests {
         fn entries_plus_legacy_file_var_fails_and_names_it() {
             let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
             for var in [
+                "OXICLOUD_S3_BUCKET_FILE",
                 "OXICLOUD_S3_ACCESS_KEY_FILE",
                 "OXICLOUD_S3_SECRET_KEY_FILE",
                 "OXICLOUD_AZURE_ACCOUNT_KEY_FILE",
@@ -7869,10 +7975,8 @@ mod db_connection_string_env_fallback_tests {
     //! `integration_tests`) and `just test` still cover them, and no
     //! other test in that build reads `DATABASE_URL`.
     use super::AppConfig;
+    use crate::common::config::ENV_TEST_LOCK as ENV_GUARD;
     use std::env;
-    use std::sync::Mutex;
-
-    static ENV_GUARD: Mutex<()> = Mutex::new(());
 
     const PRIMARY_KEY: &str = "OXICLOUD_DB_CONNECTION_STRING";
     const FALLBACK_KEY: &str = "DATABASE_URL";
@@ -8032,7 +8136,7 @@ mod env_file_tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        env_or_file_with(name, |k| m.get(k).cloned())
+        env_or_file_with(name, |k| m.get(k).map(Into::into))
     }
 
     fn secret_file(tag: &str, content: &str) -> String {
@@ -8089,6 +8193,105 @@ mod env_file_tests {
     }
 
     #[test]
+    fn a_file_over_the_limit_is_refused() {
+        let p = secret_file("big", &"x".repeat(1024 * 1024 + 1));
+        let e = run(&[("S_FILE", &p)], "S").unwrap_err();
+        assert!(e.contains("S_FILE") && e.contains("1 MiB"), "{e}");
+    }
+
+    /// Read as empty, a key file that is not written yet switched encryption
+    /// off, and `DISABLE_REGISTRATION` opened the registration.
+    #[test]
+    fn an_empty_file_is_refused() {
+        for (tag, content) in [("empty", ""), ("blank", " \r\n\n")] {
+            let p = secret_file(tag, content);
+            let e = run(&[("S_FILE", &p)], "S").unwrap_err();
+            assert!(e.contains("S_FILE") && e.contains("empty"), "{tag}: {e}");
+        }
+    }
+
+    /// A JWT secret works with the mark as part of it, so leaving it out would
+    /// change the secret without a word.
+    #[test]
+    fn a_byte_order_mark_is_refused_and_not_removed() {
+        let p = secret_file("bom", "\u{feff}value\r\n");
+        let e = run(&[("S_FILE", &p)], "S").unwrap_err();
+        assert!(e.contains("S_FILE") && e.contains("byte order mark"), "{e}");
+        assert!(!e.contains("value"), "{e}");
+    }
+
+    /// Such a value read as "not set", so the default applied without a word.
+    #[cfg(unix)]
+    #[test]
+    fn a_value_that_is_not_utf8_is_refused_in_both_forms() {
+        use std::os::unix::ffi::OsStringExt;
+        for var in ["S", "S_FILE"] {
+            let got = env_or_file_with("S", |k| {
+                (k == var).then(|| std::ffi::OsString::from_vec(vec![b'a', 0xe9]))
+            });
+            assert!(got.unwrap_err().contains(var));
+        }
+    }
+
+    /// Only known settings have the form; entry names are the operator's own.
+    #[test]
+    fn finds_the_settings_given_as_files() {
+        let vars = [
+            "OXICLOUD_SERVER_PORT_FILE",
+            "OXICLOUD_STORAGE_prod_S3_BUCKET_FILE",
+            "OXICLOUD_STORAGE_ENCRYPTION_KEY_FILE",
+            "OXICLOUD_SERVER_PORT",
+            "OXICLOUD_FOO_FILE",
+            "OXICLOUD_STORAGE_prod_FOO_FILE",
+            "PATH_FILE",
+        ];
+        assert_eq!(
+            super::value_file_settings(vars.iter().map(|v| v.to_string())),
+            [
+                "OXICLOUD_SERVER_PORT",
+                "OXICLOUD_STORAGE_prod_S3_BUCKET",
+                "OXICLOUD_STORAGE_ENCRYPTION_KEY",
+            ]
+        );
+    }
+
+    /// A setting read per request keeps its value when the file goes away, and
+    /// the value never shows up in the environment of a child process.
+    #[test]
+    fn var_reads_the_file_once_and_leaves_the_environment_alone() {
+        let _g = super::ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        const NAME: &str = "OXICLOUD_DISABLE_REGISTRATION";
+        let p = secret_file("var", "true\n");
+        // SAFETY: ENV_TEST_LOCK serialises every test touching these keys.
+        unsafe { std::env::set_var(format!("{NAME}_FILE"), &p) };
+        let first = super::var(NAME);
+        std::fs::remove_file(&p).unwrap();
+        let (second, set, env) = (super::var(NAME), super::is_set(NAME), std::env::var(NAME));
+        unsafe { std::env::remove_var(format!("{NAME}_FILE")) };
+        assert_eq!(first.as_deref(), Ok("true"));
+        assert_eq!(second.as_deref(), Ok("true"));
+        assert!(set && env.is_err());
+        assert!(super::var(NAME).is_err() && !super::is_set(NAME));
+
+        // SAFETY: as above.
+        unsafe {
+            std::env::set_var(NAME, "true");
+            std::env::set_var(format!("{NAME}_FILE"), &p);
+        }
+        let both = (
+            std::panic::catch_unwind(|| super::var(NAME)),
+            super::check_value_files(),
+        );
+        unsafe {
+            std::env::remove_var(NAME);
+            std::env::remove_var(format!("{NAME}_FILE"));
+        }
+        assert!(both.0.is_err() && both.1.is_err());
+    }
+
+    #[test]
     fn templated_storage_var() {
         let p = secret_file("tpl", "k\n");
         let n = "OXICLOUD_STORAGE_prod_S3_SECRET_KEY";
@@ -8116,11 +8319,11 @@ mod env_file_wiring_tests {
             env::set_var("OXICLOUD_OIDC_CLIENT_SECRET_FILE", &f);
         }
         let cfg = OidcConfig::from_env();
-        let pinned = env_or_file_is_set("OXICLOUD_OIDC_CLIENT_SECRET");
+        let pinned = is_set("OXICLOUD_OIDC_CLIENT_SECRET");
         unsafe { env::remove_var("OXICLOUD_OIDC_CLIENT_SECRET_FILE") };
         assert_eq!(cfg.client_secret, "oidc-from-file");
         assert!(pinned, "_FILE alone must count as env-pinned");
-        assert!(!env_or_file_is_set("OXICLOUD_OIDC_CLIENT_SECRET"));
+        assert!(!is_set("OXICLOUD_OIDC_CLIENT_SECRET"));
     }
 
     // The storage encryption key was read with a bare env::var, so a

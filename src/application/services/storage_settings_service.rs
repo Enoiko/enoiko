@@ -104,10 +104,10 @@ impl StorageSettingsService {
             if std::env::var("OXICLOUD_S3_REGION").is_ok() {
                 s3.region = env_s3.region.clone();
             }
-            if crate::common::config::env_or_file_is_set("OXICLOUD_S3_ACCESS_KEY") {
+            if crate::common::config::is_set("OXICLOUD_S3_ACCESS_KEY") {
                 s3.access_key = env_s3.access_key.clone();
             }
-            if crate::common::config::env_or_file_is_set("OXICLOUD_S3_SECRET_KEY") {
+            if crate::common::config::is_set("OXICLOUD_S3_SECRET_KEY") {
                 s3.secret_key = env_s3.secret_key.clone();
             }
             if std::env::var("OXICLOUD_S3_FORCE_PATH_STYLE").is_ok() {

@@ -67,10 +67,10 @@ impl AdminSettingsService {
 
     /// Detect which OIDC fields are overridden by environment variables
     fn get_env_overrides(&self) -> Vec<String> {
-        // env_or_file_is_set so a *_FILE Docker secret counts as env-locked too (#556)
+        // is_set so a *_FILE Docker secret counts as env-locked too (#556)
         OIDC_ENV_FIELDS
             .iter()
-            .filter(|(env_key, _)| crate::common::config::env_or_file_is_set(env_key))
+            .filter(|(env_key, _)| crate::common::config::is_set(env_key))
             .map(|(_, field_name)| field_name.to_string())
             .collect()
     }
@@ -88,7 +88,7 @@ impl AdminSettingsService {
             config.client_id = e.client_id.clone();
         }
         // #556: `_FILE` pins the secret too, else the DB value silently wins.
-        if crate::common::config::env_or_file_is_set("OXICLOUD_OIDC_CLIENT_SECRET") {
+        if crate::common::config::is_set("OXICLOUD_OIDC_CLIENT_SECRET") {
             config.client_secret = e.client_secret.clone();
         }
         if std::env::var("OXICLOUD_OIDC_SCOPES").is_ok() {
@@ -637,6 +637,27 @@ mod tests {
         unsafe { std::env::remove_var("OXICLOUD_OIDC_CLIENT_SECRET_FILE") };
         assert_eq!(cfg.client_secret, "from-file");
         assert!(overrides.contains(&"client_secret".to_string()));
+    }
+
+    /// The same for a field that is no secret: only those had the file form.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_field_given_as_a_file_counts_as_env_override() {
+        let _g = crate::common::config::ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("scopes");
+        std::fs::write(&file, "openid groups\n").unwrap();
+        // SAFETY: ENV_TEST_LOCK serialises every test touching these keys.
+        unsafe { std::env::set_var("OXICLOUD_OIDC_SCOPES_FILE", &file) };
+        let mut svc = service();
+        svc.env_oidc_config = OidcConfig::from_env();
+        let mut cfg = OidcConfig::default();
+        svc.apply_env_overrides(&mut cfg);
+        let overrides = svc.get_env_overrides();
+        unsafe { std::env::remove_var("OXICLOUD_OIDC_SCOPES_FILE") };
+        assert_eq!(cfg.scopes, "openid groups");
+        assert!(overrides.contains(&"scopes".to_string()));
     }
 
     #[tokio::test(flavor = "current_thread")]
