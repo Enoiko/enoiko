@@ -197,6 +197,16 @@ pub struct DomainError {
     pub source: Option<Box<dyn StdError + Send + Sync>>,
 }
 
+/// The result of a lookup, where only `NotFound` means "absent". Any other error
+/// proves nothing and must not be read as a free name (Enoiko #159).
+pub fn found<T>(lookup: Result<T>) -> Result<Option<T>> {
+    match lookup {
+        Ok(hit) => Ok(Some(hit)),
+        Err(e) if e.kind == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 impl DomainError {
     /// Creates a new domain error
     pub fn new<S: Into<String>>(kind: ErrorKind, entity_type: &'static str, message: S) -> Self {

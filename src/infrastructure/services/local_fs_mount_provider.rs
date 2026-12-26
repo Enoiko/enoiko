@@ -217,7 +217,8 @@ impl LocalFsMountProvider {
 fn map_io_err(e: std::io::Error, relpath: &str) -> DomainError {
     use std::io::ErrorKind as Io;
     match e.kind() {
-        Io::NotFound => DomainError::not_found("ExternalMount", relpath),
+        // `file.txt/x`: nothing can be there either.
+        Io::NotFound | Io::NotADirectory => DomainError::not_found("ExternalMount", relpath),
         Io::PermissionDenied => {
             DomainError::access_denied("ExternalMount", format!("permission denied: {relpath}"))
         }

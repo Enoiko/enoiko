@@ -791,13 +791,7 @@ impl FolderUseCase for FolderService {
         let folder = self
             .folder_storage
             .get_folder_by_path(&storage_path, drive_id)
-            .await
-            .map_err(|e| {
-                DomainError::internal_error(
-                    "FolderStorage",
-                    format!("Failed to get folder at path: {}: {}", path, e),
-                )
-            })?;
+            .await?;
 
         Ok(FolderDto::from(folder))
     }
