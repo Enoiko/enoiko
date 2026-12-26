@@ -58,12 +58,15 @@ The rules are those of [`<NAME>_FILE`](./env.md#values-from-files-file). Giving 
 Storage entries carry an operator-chosen label, which the table name supplies verbatim (case included):
 
 ```toml
+[storage]
+storage_entries = ["local_main"]
+
 [storage.entries.local_main]
 backend = "local"
 root_dir = "/var/lib/enoiko/blobs"
 ```
 
-sets `OXICLOUD_STORAGE_local_main_BACKEND` and `OXICLOUD_STORAGE_local_main_ROOT_DIR`. The keys allowed inside an entry are `backend`, `root_dir`, `encryption_key`, `s3_*` and `azure_*`, each also with `_file`.
+sets `OXICLOUD_STORAGE_ENTRIES`, `OXICLOUD_STORAGE_local_main_BACKEND` and `OXICLOUD_STORAGE_local_main_ROOT_DIR`. An entry that is not in `storage_entries` is not used, and the server says so when it starts. The keys allowed inside an entry are `backend`, `root_dir`, `encryption_key`, `s3_*` and `azure_*`, each also with `_file`.
 
 ## Unknown keys stop the boot
 
@@ -73,7 +76,7 @@ The difference that matters in practice: a key that does not name a real setting
 failed to load config /etc/enoiko/enoiko.toml: `auth.jwt_secrets` is not a setting (it would be `OXICLOUD_JWT_SECRETS`)
 ```
 
-An environment variable with the same typo is simply never read — the server boots, quietly using the default, and the mistake surfaces much later as behaviour nobody can explain.
+An environment variable with the same typo only causes a [warning](./env.md#unknown-variables): the server starts and uses the default.
 
 ## Precedence
 
