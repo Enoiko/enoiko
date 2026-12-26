@@ -253,6 +253,42 @@ HTTP 404
 
 
 # ─────────────────────────────────────────────────────────────
+# A native MOVE into a subfolder of the mount answered 409: the `ext:` id
+# of the parent was parsed as a UUID. Into the mount root it worked.
+# ─────────────────────────────────────────────────────────────
+MOVE {{base_url}}/webdav/hurl-dav-mount/hello.txt
+Destination: {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/hello.txt
+Overwrite: F
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 201
+
+
+GET {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/hello.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 200
+
+
+GET {{base_url}}/webdav/hurl-dav-mount/hello.txt
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 404
+
+
+MOVE {{base_url}}/webdav/hurl-dav-mount/hurl-dav-sub/hello.txt
+Destination: {{base_url}}/webdav/hurl-dav-mount/hello.txt
+Overwrite: F
+[BasicAuth]
+{{username}}: {{ap_pw}}
+
+HTTP 201
+
+
+# ─────────────────────────────────────────────────────────────
 # Cleanup — mount content first, through native WebDAV DELETE
 # (`resolve_or_legacy` + `delete_*_with_perms`, mount-aware; mounts
 # have no trash, so this is permanent), then the mount and the app
