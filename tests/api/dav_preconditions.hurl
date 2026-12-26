@@ -9,8 +9,8 @@
 #
 # Post-fix:
 #   * If-Match with the current ETag → write proceeds.
-#   * If-Match with a stale ETag, or on a missing object → 412,
-#     nothing written / deleted.
+#   * If-Match with a stale ETag → 412, nothing written / deleted.
+#   * If-Match on a missing object → 412 for PUT, 404 for DELETE.
 #   * If-None-Match: * on an existing object → 412.
 #   * No conditional header → unchanged behaviour.
 # =============================================================
@@ -239,11 +239,13 @@ If-Match: {{etag_v3}}
 
 HTTP 204
 
+# Was 412: the answer without the header is 404, so the header does not count
+# (RFC 7232 §5, #188).
 DELETE {{base_url}}/caldav/{{pre_cal_id}}/pre-task-1.ics
 Authorization: Bearer {{admin_token}}
 If-Match: {{etag_v3}}
 
-HTTP 412
+HTTP 404
 
 
 # ─────────────────────────────────────────────────────────────
@@ -403,6 +405,12 @@ Authorization: Bearer {{admin_token}}
 If-Match: {{card_etag_v2}}
 
 HTTP 204
+
+DELETE {{base_url}}/carddav/{{pre_book_id}}/pre-card-1.vcf
+Authorization: Bearer {{admin_token}}
+If-Match: {{card_etag_v2}}
+
+HTTP 404
 
 
 # ─────────────────────────────────────────────────────────────
