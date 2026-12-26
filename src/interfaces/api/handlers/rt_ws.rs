@@ -397,6 +397,10 @@ struct Sub {
     reader: JoinHandle<()>,
 }
 
+fn is_subscribed(subs: &HashMap<String, Sub>, topic: &str) -> bool {
+    subs.get(topic).is_some_and(|sub| !sub.reader.is_finished())
+}
+
 impl Drop for Sub {
     fn drop(&mut self) {
         // Belt-and-braces: if `remove()` bypasses `.abort()` for some
@@ -879,6 +883,26 @@ async fn handle_session(
                             continue;
                         }
 
+                        // An editor that mounted twice has lost its
+                        // subscription and edits without one: no edits from
+                        // others, and the idle sweep takes the document for
+                        // closed. A sync therefore subscribes, by the normal
+                        // path, and ends like any other subscription.
+                        if reply_kind == kind::SYNC {
+                            let topic = Topic::Collab(reply_file_id).to_wire_key();
+                            if !is_subscribed(&subs, &topic) {
+                                let _ = handle_subscribe(
+                                    Value::Null,
+                                    serde_json::json!({ "topic": topic }),
+                                    SessionCaller { id: caller_id, kind, scopes },
+                                    &state,
+                                    &mut subs,
+                                    &out_tx,
+                                )
+                                .await;
+                            }
+                        }
+
                         match collab.handle_binary_frame(caller_id, frame).await {
                             Ok(None) => {
                                 // UPDATE + AWARENESS have no per-socket
@@ -1327,10 +1351,7 @@ async fn handle_subscribe(
     // no side effects. Client reconnect logic can replay its topic set
     // without dedup. A finished reader (evicted or refused) is not active:
     // acking it would promise a stream that never delivers.
-    if subs
-        .get(&topic_str)
-        .is_some_and(|sub| !sub.reader.is_finished())
-    {
+    if is_subscribed(subs, &topic_str) {
         return success_response(id, serde_json::json!({ "subscribed": topic_str }));
     }
 
@@ -1677,44 +1698,51 @@ fn spawn_collab_forwarder(
         // The REAL subscriber, not a sentinel. `handle_subscribe` has
         // already checked Read on this resource, so the gate inside
         // `attach_file` passes — the point is that it is now asked.
-        let session = match collab.attach_file(caller_id, file_id).await {
-            Ok(s) => s,
-            Err(CollabError::DocTooLarge { limit_bytes, .. }) => {
-                tracing::info!(
-                    target: "audit",
-                    event = "collab.doc_too_large",
-                    reason = "doc_too_large",
-                    caller_id = %caller_id,
-                    file_id = %file_id,
-                    limit_bytes = limit_bytes,
-                    "👮🏻‍♂️ collab attach refused: file is over the doc size cap",
-                );
-                let topic_wire = Topic::Collab(file_id).to_wire_key();
-                let frame = revoked_notification(&topic_wire, "doc_too_large");
-                let _ = out_tx.send(SessionOut::Frame(frame)).await;
-                return;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    target: "oxicloud::collab",
-                    file_id = %file_id,
-                    error = %e,
-                    "collab forwarder: attach_file failed",
-                );
-                return;
-            }
-        };
-        let mut rx = match session.subscribe_updates().await {
-            Ok(rx) => rx,
-            Err(e) => {
-                tracing::warn!(
+        let mut attached = None;
+        // Twice: the idle sweep may end the session between the two steps.
+        for _ in 0..2 {
+            let session = match collab.attach_file(caller_id, file_id).await {
+                Ok(s) => s,
+                Err(CollabError::DocTooLarge { limit_bytes, .. }) => {
+                    tracing::info!(
+                        target: "audit",
+                        event = "collab.doc_too_large",
+                        reason = "doc_too_large",
+                        caller_id = %caller_id,
+                        file_id = %file_id,
+                        limit_bytes = limit_bytes,
+                        "👮🏻‍♂️ collab attach refused: file is over the doc size cap",
+                    );
+                    let topic_wire = Topic::Collab(file_id).to_wire_key();
+                    let frame = revoked_notification(&topic_wire, "doc_too_large");
+                    let _ = out_tx.send(SessionOut::Frame(frame)).await;
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        target: "oxicloud::collab",
+                        file_id = %file_id,
+                        error = %e,
+                        "collab forwarder: attach_file failed",
+                    );
+                    return;
+                }
+            };
+            match session.subscribe_updates().await {
+                Ok(rx) => {
+                    attached = Some((session, rx));
+                    break;
+                }
+                Err(e) => tracing::warn!(
                     target: "oxicloud::collab",
                     file_id = %file_id,
                     error = %e,
                     "collab forwarder: subscribe_updates failed",
-                );
-                return;
+                ),
             }
+        }
+        let Some((session, mut rx)) = attached else {
+            return;
         };
         use crate::application::services::collab_wire::encode_binary_frame;
         let topic_wire = Topic::Collab(file_id).to_wire_key();
