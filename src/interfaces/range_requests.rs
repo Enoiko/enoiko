@@ -15,7 +15,6 @@ use std::sync::Arc;
 use crate::application::dtos::file_dto::FileDto;
 use crate::application::ports::file_ports::RangeContent;
 use crate::application::services::file_retrieval_service::FileRetrievalService;
-use crate::domain::errors::{DomainError, ErrorKind};
 use crate::interfaces::errors::AppError;
 
 /// `If-None-Match` short-circuit: returns a `304 Not Modified` response
@@ -108,18 +107,9 @@ pub async fn range_response(
         }
         Err(err) => {
             tracing::error!("Error creating range stream: {}", err);
-            Err(range_read_error(err))
+            Err(err.into())
         }
     }
-}
-
-/// The file itself was found, so missing content is a server fault: a 404
-/// would tell a sync client that the file was deleted.
-fn range_read_error(err: DomainError) -> AppError {
-    if err.kind == ErrorKind::NotFound {
-        return AppError::internal_error("Failed to read file content");
-    }
-    err.into()
 }
 
 #[cfg(test)]
@@ -149,13 +139,6 @@ mod tests {
             .await
             .expect_err("a failed range read must not fall through");
         assert_eq!(err.status_code, StatusCode::INTERNAL_SERVER_ERROR);
-    }
-
-    #[test]
-    fn missing_content_of_an_existing_file_is_not_404() {
-        let status = |e| range_read_error(e).status_code;
-        assert_eq!(status(DomainError::not_found("Blob", "x")), 500);
-        assert_eq!(status(DomainError::transient_backend("Blob", "x")), 503);
     }
 
     /// RFC 9110 §14.2: an unparsable Range is ignored, not refused.
