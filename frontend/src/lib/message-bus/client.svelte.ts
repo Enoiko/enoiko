@@ -22,6 +22,7 @@ import log from 'loglevel';
 import { untrack } from 'svelte';
 
 import { apiJson } from '$lib/api/client';
+import { rtWsUrl } from './ws-bus-transport';
 import { session } from '$lib/stores/session.svelte';
 import { getCsrfHeaders } from '$lib/api/csrf';
 import { RtErrorCode } from './error-codes';
@@ -260,10 +261,9 @@ export class PerTabMessageBusClient implements MessageBusClient {
 		// Default to same-origin `/api/rt/ws`. `location` is unavailable
 		// in SSR; the client is instantiated lazily on first `subscribe`
 		// so this executes in the browser.
-		const defaultUrl = () => {
-			const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-			return `${proto}//${window.location.host}${base}/api/rt/ws`;
-		};
+		// Shared with the SharedWorker's `wsUrl()` so the two cannot drift —
+		// the worker's copy had lost `base`, breaking the bus under a prefix.
+		const defaultUrl = () => rtWsUrl(window.location, base);
 		this.#url = opts?.url ?? (typeof window !== 'undefined' ? defaultUrl() : '');
 		this.#WebSocketCtor = opts?.WebSocketCtor ?? WebSocket;
 

@@ -72,11 +72,49 @@ interface PendingCall {
 	reject: (error: MessageBusError) => void;
 }
 
+/**
+ * The realtime WebSocket URL for an origin and a deployment base path.
+ *
+ * Two callers build this — the per-tab client and the SharedWorker — and they
+ * drifted: the worker hardcoded `/api/rt/ws` off `self.location.host` and
+ * dropped the prefix, so on a deployment under `OXICLOUD_BASE_PATH` the bus
+ * connected to a path the server does not serve. The bus degrades to the
+ * `X-Server-Status` header-diff path when the socket is down, so the symptom
+ * was silent: live updates simply stopped, with no error anywhere.
+ *
+ * Both now call this, so there is one expression to be wrong. They differ only
+ * in where the prefix comes from — see [`basePathFromScriptUrl`] for the
+ * worker, which cannot import `$app/paths`.
+ */
+export function rtWsUrl(origin: { protocol: string; host: string }, base: string): string {
+	const proto = origin.protocol === 'https:' ? 'wss:' : 'ws:';
+	return `${proto}//${origin.host}${base}/api/rt/ws`;
+}
+
+/**
+ * Deployment base path, recovered from a worker's own script URL.
+ *
+ * A SharedWorker runs outside the app bundle, so `base` from `$app/paths` is
+ * not available to it and the build-time constant would be empty anyway on a
+ * prefixed deployment. `service-worker.ts` solves this by deriving from its own
+ * URL; the bus worker needs the same trick with one adjustment, because Vite
+ * emits it deeper: `{base}/_app/immutable/workers/worker-<hash>.js`.
+ *
+ * Cutting at `/_app/` therefore yields the prefix. At the root the marker is at
+ * index 0 and there is no prefix to find, which is why the guard is `> 0`. A
+ * worker served from anywhere else yields `''` — the previous behaviour, so an
+ * unprefixed deployment is unaffected either way.
+ */
+export function basePathFromScriptUrl(pathname: string): string {
+	const marker = pathname.indexOf('/_app/');
+	return marker > 0 ? pathname.slice(0, marker) : '';
+}
+
 /** Factory options. The WS URL is the only mandatory config; the
  *  constructor + listener registration are both injectable so Vitest
  *  can drive the implementation against a fake. */
 export interface WsBusTransportOptions {
-	/** `wss://host/api/rt/ws`. */
+	/** `wss://host{base}/api/rt/ws` — build it with [`rtWsUrl`]. */
 	wsUrl: string;
 	/** Injectable WebSocket constructor; tests pass a stub. */
 	WebSocketCtor?: typeof WebSocket;
