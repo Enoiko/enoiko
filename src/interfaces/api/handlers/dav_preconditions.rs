@@ -23,13 +23,13 @@ use crate::interfaces::errors::AppError;
 /// The conditional headers of one request, captured before the body is
 /// consumed.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(super) struct DavPreconditions {
+pub(crate) struct DavPreconditions {
     if_match: Option<String>,
     if_none_match: Option<String>,
 }
 
 impl DavPreconditions {
-    pub(super) fn from_headers(headers: &HeaderMap) -> Self {
+    pub(crate) fn from_headers(headers: &HeaderMap) -> Self {
         Self {
             if_match: joined_header(headers, header::IF_MATCH),
             if_none_match: joined_header(headers, header::IF_NONE_MATCH),
@@ -38,7 +38,7 @@ impl DavPreconditions {
 
     /// `true` when the request carries no conditional header — the caller
     /// can then skip resolving the current ETag entirely.
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.if_match.is_none() && self.if_none_match.is_none()
     }
 
@@ -46,7 +46,7 @@ impl DavPreconditions {
     /// object does not exist). Order per RFC 7232 §6: `If-Match` first,
     /// then `If-None-Match`; for the unsafe methods handled here either
     /// failure is `412 Precondition Failed`.
-    pub(super) fn check(&self, current_etag: Option<&str>) -> Result<(), AppError> {
+    pub(crate) fn check(&self, current_etag: Option<&str>) -> Result<(), AppError> {
         if let Some(if_match) = &self.if_match
             && if_match_precondition_fails(if_match, current_etag)
         {
@@ -295,5 +295,58 @@ mod tests {
             "BEGIN:VCALENDAR\nBEGIN:VEVENT\nuid;X-FOO=bar: ev-1 \nEND:VEVENT\nEND:VCALENDAR\n";
         assert_eq!(ical_object_uid(body).as_deref(), Some("ev-1"));
         assert_eq!(ical_object_uid("BEGIN:VCALENDAR\nEND:VCALENDAR\n"), None);
+    }
+
+    // ── #989 regression pins ──────────────────────────────────────────
+    //
+    // These two properties are why the WebDAV and NextCloud file surfaces
+    // were moved onto this engine instead of keeping their own spelling of
+    // the check (upstream AtalayaLabs/OxiCloud#989 by @swissiety, parts 2
+    // and 3). Neither is visible from the file handlers' own tests, where
+    // the engine is just a dependency — so they are pinned here, at the one
+    // place that now decides them for every DAV surface.
+
+    #[test]
+    fn list_split_over_two_header_lines_is_read_whole() {
+        // RFC 9110 §5.3: a list-valued header may arrive as several lines,
+        // and together they mean one list. Reading only the first made the
+        // current ETag look absent from the client's list, so a legitimate
+        // conditional write was refused with 412 — and a client that sends
+        // its list that way could not conditionally delete at all.
+        let quoted = format!("\"{ETAG}\"");
+        let mut map = HeaderMap::new();
+        map.append(header::IF_MATCH, HeaderValue::from_static("\"other-etag\""));
+        map.append(header::IF_MATCH, HeaderValue::from_str(&quoted).unwrap());
+        assert!(
+            DavPreconditions::from_headers(&map)
+                .check(Some(ETAG))
+                .is_ok(),
+            "the matching tag is on the second line; both lines are one list"
+        );
+    }
+
+    #[test]
+    fn unreadable_header_fails_closed_instead_of_counting_as_absent() {
+        // The file surfaces read these with `to_str().ok()`, which yields
+        // `None` for a value outside visible ASCII — indistinguishable from
+        // "no header sent". A condition that could not be evaluated was
+        // therefore treated as one never asked for, and `If-Match:
+        // <garbage>` wrote unconditionally. It has to fail closed: an ETag
+        // is `*` or a quoted string of visible ASCII (RFC 9110 §8.8.3), so
+        // unreadable bytes can never be a tag that would have matched.
+        let mut map = HeaderMap::new();
+        map.append(
+            header::IF_MATCH,
+            HeaderValue::from_bytes(b"\"\xff\xfe-not-ascii\"").unwrap(),
+        );
+        let pre = DavPreconditions::from_headers(&map);
+        assert!(
+            !pre.is_empty(),
+            "an unreadable value is still a header sent"
+        );
+        assert_eq!(
+            status(pre.check(Some(ETAG))),
+            Some(StatusCode::PRECONDITION_FAILED)
+        );
     }
 }

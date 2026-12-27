@@ -19,6 +19,7 @@ use quick_xml::Writer;
 use std::pin::Pin;
 use uuid::Uuid;
 
+use super::dav_preconditions::DavPreconditions;
 use crate::application::adapters::webdav_adapter::{
     LockInfo, PropFindRequest, PropPatchOp, QualifiedName, WebDavAdapter, is_protected_property,
 };
@@ -1906,11 +1907,12 @@ async fn handle_put(
         .get("If")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    let if_none_match = req
-        .headers()
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string());
+    // Cloned because the body is consumed below and
+    // `DavPreconditions` reads the raw values: it has to tell an
+    // unreadable header from an absent one, which `to_str().ok()` cannot.
+    let put_headers = req.headers().clone();
+    // Still needed on its own for the CAS snapshot further down, where only
+    // a SPECIFIC validator (not `*`) pins an expected content hash.
     let if_match = req
         .headers()
         .get(header::IF_MATCH)
@@ -2019,18 +2021,7 @@ async fn handle_put(
     // Shared with `handle_patch` (both surfaces) — handles comma-separated
     // multi-value lists and the weak/strong distinction the previous
     // hand-rolled single-tag comparison here didn't.
-    if let Some(ref value) = if_none_match
-        && if_none_match_precondition_fails(value, current_etag.as_deref())
-    {
-        return Err(AppError::precondition_failed(
-            "If-None-Match — resource already exists with that ETag",
-        ));
-    }
-    if let Some(ref value) = if_match
-        && if_match_precondition_fails(value, current_etag.as_deref())
-    {
-        return Err(AppError::precondition_failed("If-Match — ETag mismatch"));
-    }
+    DavPreconditions::from_headers(&put_headers).check(current_etag.as_deref())?;
 
     // Preserve the pre-ingest content snapshot for a specific If-Match
     // validator. The repository checks it in the same transaction as the
@@ -2194,10 +2185,6 @@ pub(crate) fn if_none_match_precondition_fails(header: &str, current_etag: Optio
     })
 }
 
-/// RFC 7232 §3.1 — `If-Match` fails when:
-///   - the resource doesn't currently exist (no strong validator to match), OR
-///   - the header isn't `*` and no listed ETag strong-matches the current one
-///     (weak validators in the request never satisfy a strong-match).
 pub(crate) fn if_match_precondition_fails(header: &str, current_etag: Option<&str>) -> bool {
     let v = header.trim();
     let Some(current) = current_etag else {
@@ -2370,16 +2357,9 @@ async fn handle_patch(
         .get("If")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    let if_none_match = req
-        .headers()
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string());
-    let if_match = req
-        .headers()
-        .get(header::IF_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string());
+    // Cloned for `DavPreconditions`, which needs the raw values to
+    // tell an unreadable header from an absent one.
+    let patch_headers = req.headers().clone();
     let content_length = req
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -2436,19 +2416,7 @@ async fn handle_patch(
     }
 
     // ── RFC 7232 conditional preconditions ────────────────────────────
-    let current_etag = Some(file.etag.as_str());
-    if let Some(ref value) = if_none_match
-        && if_none_match_precondition_fails(value, current_etag)
-    {
-        return Err(AppError::precondition_failed(
-            "If-None-Match — resource already exists with that ETag",
-        ));
-    }
-    if let Some(ref value) = if_match
-        && if_match_precondition_fails(value, current_etag)
-    {
-        return Err(AppError::precondition_failed("If-Match — ETag mismatch"));
-    }
+    DavPreconditions::from_headers(&patch_headers).check(Some(file.etag.as_str()))?;
 
     // ── Range parsing + validation ─────────────────────────────────────
     let (start, end) = parse_update_range(&update_range_header, file.size)?;
@@ -2820,20 +2788,81 @@ async fn handle_delete(
     // caller. Also preserves `QuotaExceeded → 507`,
     // `AlreadyExists → 409`, `InvalidInput → 400` shapes surfacing
     // through the standard error mapping.
-    match find_resource(&state, &path, drive_id).await? {
-        Some(ResolvedResource::Folder(folder)) => {
+    let resolved = find_resource(&state, &path, drive_id).await?;
+
+    // ── RFC 7232 conditional preconditions ────────────────────────────
+    //
+    // Reported and fixed upstream by @swissiety in
+    // AtalayaLabs/OxiCloud#989; reimplemented here because that patch is
+    // stacked on two PRs this repository already carries (#963 → Enoiko#123,
+    // #940 → Enoiko#121), so picking it would re-land shipped code. See
+    // `docs/plan/upstream-pick-ledger.md`.
+    //
+    // DELETE ignored both headers, so a client holding a stale ETag — it saw
+    // v1 while someone else stored v2 — deleted v2 anyway. A lost update, and
+    // silent: the client's own precondition appeared to be honoured.
+    //
+    // RFC 7232 §5: a precondition only applies if the request would otherwise
+    // succeed. A missing resource is therefore 404 and not 412, which is also
+    // what the CalDAV/CardDAV surfaces answer (`dav_preconditions.rs`), so the
+    // two agree. Resolving first and checking after is what makes that
+    // possible.
+    //
+    // `DavPreconditions` is the engine every DAV surface uses — CalDAV and
+    // CardDAV object writes included — so a list split over several header
+    // lines is read whole (RFC 9110 §5.3) and a value that is not readable
+    // fails the match rather than counting as "no header". Those are parts 2
+    // and 3 of #989, and they arrive by sharing the engine rather than by
+    // being reimplemented here.
+    let Some(resource) = resolved else {
+        return Err(AppError::not_found(format!("Resource not found: {}", path)));
+    };
+    let preconditions = DavPreconditions::from_headers(req.headers());
+    if !preconditions.is_empty() {
+        // AuthZ BEFORE the precondition verdict, or 412 becomes an existence
+        // oracle: a caller who may not delete would learn that the resource
+        // exists and that its ETag is not the one they hold. A conditional
+        // DELETE must answer exactly what an unconditional one answers —
+        // 404 without access, 403 as a viewer — and only then 412.
+        // `authz.require` returns the graduated denial (403 with Read, else
+        // 404), so routing through it keeps the anti-enumeration shape.
+        //
+        // Guarded by `is_empty` so an unconditional DELETE pays no extra
+        // round trip: the common case is unchanged.
+        let target = match &resource {
+            ResolvedResource::Folder(folder) => Resource::Folder(
+                Uuid::parse_str(&folder.id)
+                    .map_err(|_| AppError::not_found(format!("Resource not found: {}", path)))?,
+            ),
+            ResolvedResource::File(file) => Resource::File(
+                Uuid::parse_str(&file.id)
+                    .map_err(|_| AppError::not_found(format!("Resource not found: {}", path)))?,
+            ),
+        };
+        state
+            .authorization
+            .require(Subject::User(user.id), Permission::Delete, target)
+            .await?;
+        let current_etag = match &resource {
+            ResolvedResource::Folder(folder) => folder.etag.as_str(),
+            ResolvedResource::File(file) => file.etag.as_str(),
+        };
+        preconditions.check(Some(current_etag))?;
+    }
+
+    match resource {
+        ResolvedResource::Folder(folder) => {
             folder_service
                 .delete_folder_with_perms(&folder.id, user.id)
                 .await
                 .map_err(AppError::from)?;
         }
-        Some(ResolvedResource::File(file)) => {
+        ResolvedResource::File(file) => {
             file_management_service
                 .delete_file_with_perms(&file.id, user.id)
                 .await
                 .map_err(AppError::from)?;
         }
-        None => return Err(AppError::not_found(format!("Resource not found: {}", path))),
     }
 
     // Dead-property rows attached to the deleted file/folder are reaped

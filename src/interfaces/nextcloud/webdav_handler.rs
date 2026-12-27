@@ -33,11 +33,11 @@ use crate::domain::services::path_service::normalize_storage_name;
 use crate::infrastructure::services::path_resolver_service::ResolvedResource;
 use crate::infrastructure::services::webdav_dead_property_store::ResourceRef;
 use crate::interfaces::api::handlers::dav_paths::{find_create_target, find_resource};
+use crate::interfaces::api::handlers::dav_preconditions::DavPreconditions;
 use crate::interfaces::api::handlers::webdav_handler::{
     PROPFIND_BATCH_SIZE, cas_write_patch, dead_props_for, enforce_native_lock, file_dead_props,
-    files_dead_props_map, folder_dead_props, folders_dead_props_map, if_match_precondition_fails,
-    if_none_match_precondition_fails, mount_file_get_response, parse_update_range,
-    splice_patch_streams,
+    files_dead_props_map, folder_dead_props, folders_dead_props_map, mount_file_get_response,
+    parse_update_range, splice_patch_streams,
 };
 use crate::interfaces::errors::AppError;
 use crate::interfaces::range_requests::{not_modified_response, range_response};
@@ -282,7 +282,9 @@ pub async fn handle_nc_webdav(
         "PUT" => handle_put(state, req, &session, &subpath).await,
         "PATCH" => handle_patch(state, req, &session, &subpath).await,
         "MKCOL" => handle_mkcol(state, &session, &subpath).await,
-        "DELETE" => handle_delete(state, &session, &subpath).await,
+        // `req.headers()` as `handle_get` takes them: DELETE needs the RFC
+        // 7232 conditional headers (#989).
+        "DELETE" => handle_delete(state, &session, &subpath, req.headers()).await,
         "MOVE" => handle_move(state, req, &session, &subpath).await,
         "HEAD" => handle_head(state, &session, &subpath).await,
         "PROPPATCH" => handle_proppatch(state, req, &session, &subpath).await,
@@ -907,16 +909,9 @@ async fn handle_put(
     };
     let current_etag = existing.as_ref().map(|f| f.etag.as_str());
 
-    if let Some(value) = req
-        .headers()
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        && if_none_match_precondition_fails(value, current_etag)
-    {
-        return Ok(precondition_failed_response());
-    }
-    if let Some(value) = if_match.as_deref()
-        && if_match_precondition_fails(value, current_etag)
+    if DavPreconditions::from_headers(req.headers())
+        .check(current_etag)
+        .is_err()
     {
         return Ok(precondition_failed_response());
     }
@@ -1103,16 +1098,9 @@ async fn handle_patch(
         .ok_or_else(|| AppError::bad_request("PATCH requires an X-Update-Range header"))?;
 
     // Extract all headers before consuming `req` into the body stream.
-    let if_none_match = req
-        .headers()
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    let if_match = req
-        .headers()
-        .get(header::IF_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+    // Cloned for `DavPreconditions`, which needs the raw values to
+    // tell an unreadable header from an absent one.
+    let patch_headers = req.headers().clone();
     let content_length = req
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -1179,14 +1167,9 @@ async fn handle_patch(
     }
 
     // ── RFC 7232 conditional preconditions ────────────────────────────
-    let current_etag = Some(file.etag.as_str());
-    if let Some(ref value) = if_none_match
-        && if_none_match_precondition_fails(value, current_etag)
-    {
-        return Ok(precondition_failed_response());
-    }
-    if let Some(ref value) = if_match
-        && if_match_precondition_fails(value, current_etag)
+    if DavPreconditions::from_headers(&patch_headers)
+        .check(Some(file.etag.as_str()))
+        .is_err()
     {
         return Ok(precondition_failed_response());
     }
@@ -1384,6 +1367,7 @@ async fn handle_delete(
     state: Arc<AppState>,
     session: &crate::interfaces::nextcloud::session::NcSession,
     subpath: &str,
+    headers: &axum::http::HeaderMap,
 ) -> Result<Response<Body>, AppError> {
     let user = &session.user;
     let chroot = session.require_chroot()?;
@@ -1399,6 +1383,55 @@ async fn handle_delete(
     let resolved = find_resource(&state, &internal_path, chroot.drive_id)
         .await?
         .ok_or_else(|| AppError::not_found("Resource not found"))?;
+
+    // ── RFC 7232 conditional preconditions ────────────────────────────
+    //
+    // The NextCloud half of the same gap, reported and fixed upstream by
+    // @swissiety in AtalayaLabs/OxiCloud#989. Both surfaces had to be done
+    // together: a client that cannot delete conditionally over `/webdav`
+    // simply uses `/remote.php/dav/files`, and the sync clients prefer the
+    // latter — fixing one door is fixing none.
+    //
+    // The resolve above already answers 404 for a missing resource, which is
+    // what RFC 7232 §5 wants (a precondition applies only to a request that
+    // would otherwise succeed), so the check sits after it.
+    // `DavPreconditions` is the one engine every DAV surface uses, so the
+    // multi-line list and unreadable-value rules are the same here as on
+    // CalDAV (#989 parts 2 and 3, taken by sharing rather than by copying).
+    let preconditions = DavPreconditions::from_headers(headers);
+    if !preconditions.is_empty() {
+        // AuthZ BEFORE the verdict, or 412 is an existence oracle: a caller
+        // who may not delete would learn the resource exists and that its
+        // ETag is not theirs. A conditional DELETE answers exactly what an
+        // unconditional one answers first — `require` gives the graduated
+        // denial (403 with Read, else 404) — and only then 412.
+        //
+        // Guarded by `is_empty` so an unconditional DELETE pays no extra
+        // round trip; the arms below still take their own `Read` grant.
+        let target = match &resolved {
+            ResolvedResource::Folder(folder) => Resource::Folder(
+                Uuid::parse_str(&folder.id)
+                    .map_err(|_| AppError::not_found("Resource not found"))?,
+            ),
+            ResolvedResource::File(file) => Resource::File(
+                Uuid::parse_str(&file.id).map_err(|_| AppError::not_found("Resource not found"))?,
+            ),
+        };
+        state
+            .authorization
+            .require(Subject::User(user.id), Permission::Delete, target)
+            .await?;
+        let current_etag = match &resolved {
+            ResolvedResource::Folder(folder) => folder.etag.as_str(),
+            ResolvedResource::File(file) => file.etag.as_str(),
+        };
+        // Shared logic, NextCloud rendering: this surface answers a bare 412
+        // with an empty body where the native one renders the JSON error
+        // body. Pre-existing NC behaviour, not this change's to alter.
+        if preconditions.check(Some(current_etag)).is_err() {
+            return Ok(precondition_failed_response());
+        }
+    }
 
     match resolved {
         ResolvedResource::Folder(folder) => {

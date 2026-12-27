@@ -189,8 +189,9 @@ HTTP 204
 #     round-trips. A pin that passes or fails on timing teaches a future
 #     reader nothing and gets muted.
 #
-#     So it is tracked as its own fix with its own pin rather than imported
-#     as a flaky assertion. The rest of this file holds regardless of the
+#     So it is Enoiko#215, to land with this case restored rather than
+#     rewritten: once the guard exists, 412 is correct whether or not the
+#     flush has run, which is what turns the assertion back into a pin. The rest of this file holds regardless of the
 #     flusher, which is why it is here and that case is not.
 
 
@@ -289,9 +290,10 @@ If-Match: *
 HTTP 204
 
 
-# 5b. NOT PINNED HERE either — same reason as the /webdav case above, and
-#     the trash path this door takes instead of deleting does not change
-#     it: without a pending-bump guard the assertion is a race.
+# 5b. NOT PINNED HERE either — same reason as the /webdav case above
+#     (Enoiko#215). The trash path this door takes instead of deleting
+#     does not change it: the file is still lost, and without a
+#     pending-bump guard the assertion is still a race.
 
 
 # =============================================================
