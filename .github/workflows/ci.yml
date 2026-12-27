@@ -85,6 +85,14 @@ env:
   RUSTFLAGS: "-Dwarnings"
   DATABASE_URL: "postgres://postgres:postgres@localhost/oxicloud_test"
 
+# Workflow-level least-privilege for the GITHUB_TOKEN. Every job here is a
+# test / lint / build; none write back to the repo or the issue tracker.
+# The one exception, `rust-audit`, overrides at the job level with the extra
+# `issues: write` it needs for cargo-audit regression issues. CodeQL alert:
+# `actions/missing-workflow-permissions`.
+permissions:
+  contents: read
+
 jobs:
 
   # Detect which parts of the codebase changed
