@@ -1390,7 +1390,7 @@ async fn run(config: common::config::AppConfig) -> Result<(), Box<dyn std::error
         // — see `interfaces/middleware/trace_span.rs` for the catalogue.
         app = Router::new()
             // Health / readiness probes — no auth, mounted at root
-            .merge(health_routes.layer(access_log!("http::probe")))
+            .merge(health_routes.clone().layer(access_log!("http::probe")))
             // Magic-link redemption — top-level, no `/api/` prefix
             .merge(magic_link_router.layer(access_log!("http::web")))
             // EVERYTHING under `/api`, through ONE gated router.
@@ -1425,6 +1425,9 @@ async fn run(config: common::config::AppConfig) -> Result<(), Box<dyn std::error
         // RFC 6764 `.well-known/{caldav,carddav}` discovery routers are
         // gated with their protocol — advertising discovery for a 404'd
         // surface would be misleading.
+        // These `.well-known` merges give the PREFIXED path. The same routers
+        // are merged again onto the outer router below to answer at the origin
+        // root — both are probed in practice, see the comment there.
         if config.features.enable_caldav {
             app = app
                 .merge(well_known_caldav.clone().layer(access_log!("http::dav")))
@@ -1744,6 +1747,59 @@ async fn run(config: common::config::AppConfig) -> Result<(), Box<dyn std::error
     // [`shutdown_signal`] alongside this one.
     let last_seen_tracker = app_state.last_seen_tracker.clone();
 
+    // A SECOND copy of the RFC 6764 discovery routers, for the ORIGIN root.
+    //
+    // Both locations are probed in practice and neither can be dropped:
+    //
+    // - a CalDAV client is given a HOST, not a path, and probes
+    //   `https://host/.well-known/caldav` (RFC 6764 / RFC 8615). The merge
+    //   inside the app router cannot serve that, because the `nest` below
+    //   prefixes it to `{base}/.well-known/caldav`.
+    // - NextCloud's own setup check requests the PREFIXED
+    //   `{base}/.well-known/carddav` regardless of its `overwritewebroot`,
+    //   and NextCloud's documented nginx rules redirect the prefixed path
+    //   too. That one is served by the merge inside the app router.
+    //
+    // Both answer with the same redirect, whose target already carries the
+    // prefix via `server_base_path()` — the PATH is what differs, not the
+    // Location. Only built when a prefix exists: with none, the two paths are
+    // the same and merging twice would panic on the overlapping route.
+    //
+    // Gated per protocol, like the merge above: advertising discovery for a
+    // surface that answers 404 would be misleading.
+    let root_well_known = (!config.base_path.is_empty()).then(|| {
+        let mut r = Router::new();
+        if config.features.enable_caldav {
+            r = r.merge(well_known_caldav.layer(access_log!("http::dav")));
+        }
+        if config.features.enable_carddav {
+            r = r.merge(well_known_carddav.layer(access_log!("http::dav")));
+        }
+        r.with_state(app_state.clone())
+    });
+
+    // Container probes, for the ORIGIN root — the same reasoning, with
+    // availability rather than usability at stake.
+    //
+    // `Dockerfile`'s HEALTHCHECK runs `wget http://127.0.0.1:8086/health` and
+    // `docker-compose.yml` probes `/ready`. Both paths are baked into the image
+    // and cannot read OXICLOUD_BASE_PATH, so with the probes reachable only
+    // under a prefix the healthcheck fails forever and the orchestrator keeps
+    // restarting a container that is in fact serving correctly.
+    //
+    // `create_health_routes` already says it is "mounted directly at `/`, not
+    // under `/api/` (follow docker/kubernetes best practices)" — the nest
+    // silently took that away. The in-app merge above stays, so a probe aimed
+    // at the prefixed path keeps working too.
+    //
+    // `with_state` again only to collapse the router's state type: the handlers
+    // already have theirs from `create_health_routes`.
+    let root_health = (!config.base_path.is_empty()).then(|| {
+        health_routes
+            .layer(access_log!("http::probe"))
+            .with_state(app_state.clone())
+    });
+
     // Provide the fully-built state to the router
     let app = app.with_state(app_state);
 
@@ -1780,6 +1836,18 @@ async fn run(config: common::config::AppConfig) -> Result<(), Box<dyn std::error
         Router::new()
             .route(&trailing_slash, axum::routing::get(redirect_to_base))
             .nest(&config.base_path, app)
+    };
+
+    // Merged after the nest, so these paths are the origin's rather than the
+    // prefix's. `None` when there is no prefix — the in-app merge already
+    // serves the same paths there.
+    let app = match root_well_known {
+        Some(well_known) => app.merge(well_known),
+        None => app,
+    };
+    let app = match root_health {
+        Some(health) => app.merge(health),
+        None => app,
     };
 
     // TCP_NODELAY is inherited from the listening socket on Linux,
