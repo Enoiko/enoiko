@@ -170,6 +170,16 @@ jobs:
       security-events: write
       contents: read
       actions: read
+    env:
+      # Drop `#[cfg(test)]` code from extraction entirely — same way
+      # `cargo build --lib` excludes test targets at compile time. Alerts in
+      # inline test fixtures (hard-coded keys, cleartext logging of fixture
+      # passwords, …) therefore stop being generated at the source instead
+      # of needing per-alert dismissal in the Security tab. See the
+      # `codeql-config.yml` notes for rationale and alternatives considered.
+      # Citation (maintainer-confirmed workaround):
+      # https://github.com/github/codeql/issues/20771
+      CODEQL_EXTRACTOR_RUST_OPTION_CARGO_CFG_OVERRIDES: -test
     steps:
       - uses: actions/checkout@v7
       # The repo needs Rust 1.93+ (edition 2024); the runner's preinstalled
