@@ -26,7 +26,7 @@ paths-ignore:
   # fixture accounts as the Hurl scenarios.
   - '**/*.test.*'
 
-# ── What this file does NOT fix ─────────────────────────────────────────────
+# ── What this file does NOT fix (and what fixes it instead) ────────────────
 #
 # **`paths-ignore` applies to Rust only when the database is built WITHOUT a
 # build.** GitHub's documentation is explicit: the option applies "when you run
@@ -43,23 +43,29 @@ paths-ignore:
 # document the intent either way. Treat them as a statement of which trees are
 # fixtures, not as a guarantee that CodeQL skipped them.
 #
-# **Inline `#[cfg(test)]` modules cannot be excluded at all.** This repo keeps
-# most Rust tests as `#[cfg(test)] mod tests` inside the file under test (~36
-# files), so their fixtures sit in `src/` beside production code — e.g.
-# `let password = "same_password"` in
-# `infrastructure/services/password_hasher.rs`, which is alert 72,
-# `rust/hard-coded-cryptographic-value`, filed at critical severity.
-#
+# **Inline `#[cfg(test)]` modules — solved in the workflow, not here.** This
+# repo keeps most Rust tests as `#[cfg(test)] mod tests` inside the file under
+# test (~36 files), so their fixtures sit in `src/` beside production code.
 # No glob reaches that without excluding `src/`, which would blind the scan to
-# the only tree that matters. CodeQL exposes no cargo-target option — there is
-# no documented `cargo_all_targets` or equivalent — and `build-mode: manual`,
-# which would let a `cargo build --lib` exclude test targets, is not documented
-# as supported for Rust.
+# the only tree that matters.
 #
-# So the steady-state workflow for that class is **dismissing the alert as
-# "Used in tests"** in the Security tab. It will recur on any test that assigns
-# a literal to something named `password`, `key` or `secret`. That is a real
-# cost of the inline-test convention, not an argument against it.
+# The fix lives in `.github/workflows/codeql.yml` as a job-level env var on
+# the Rust analysis:
+#
+#   env:
+#     CODEQL_EXTRACTOR_RUST_OPTION_CARGO_CFG_OVERRIDES: -test
+#
+# This tells the Rust extractor to assume the `test` config is NOT set, so
+# `#[cfg(test)]` code is never added to the CodeQL database — the same way
+# `cargo build --lib` excludes test targets at compile time. Alerts that used
+# to require per-instance dismissal as "Used in tests" (hard-coded crypto
+# keys, cleartext logging of fixture passwords, …) therefore stop being
+# generated at the source. Citation and maintainer confirmation:
+# https://github.com/github/codeql/issues/20771
+#
+# Side effect worth naming: code gated by the `test_utils` cargo feature is
+# NOT touched by the flag — that feature is its own cfg symbol and does ship
+# into some release binaries. Its CodeQL coverage is preserved.
 #
 # ── What was deliberately NOT done ──────────────────────────────────────────
 #
@@ -70,8 +76,7 @@ paths-ignore:
 #         id: rust/hard-coded-cryptographic-value
 #
 # That silences the production half of the very file that triggered it.
-# `password_hasher.rs` is exactly where a hard-coded key would matter, and the
-# rule's imprecision here is a Rust extractor limitation — it cannot see
-# `cfg(test)` — not a reason to stop asking the question. If this rule ever
-# becomes unmanageable, narrow it by `problem.severity` or dismiss per alert;
-# do not drop the id.
+# `password_hasher.rs` is exactly where a hard-coded key would matter. The
+# cfg-override above addresses the test-context noise without dropping the
+# rule, so there is no reason to exclude it. If a future finding is deemed a
+# true FP on prod code, dismiss per alert; do not drop the id.
