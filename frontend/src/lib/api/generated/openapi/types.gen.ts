@@ -16236,6 +16236,10 @@ export type UpdateSharedLinkData = {
 
 export type UpdateSharedLinkErrors = {
     /**
+     * The caller may no longer share the item
+     */
+    403: ApiErrorBody;
+    /**
      * Share not found
      */
     404: ApiErrorBody;
