@@ -32,6 +32,7 @@
 import type { BrowserContext, Page } from '@playwright/test';
 
 import { test, expect, uiLogin, TEST_ADMIN } from './coverage-helpers';
+import { withBasePath } from './helpers';
 
 type BusChainSnapshot = {
 	ok: boolean;
@@ -78,7 +79,10 @@ async function adminFetch<T>(tab: Page, url: string): Promise<T> {
 			});
 			return { ok: res.ok, status: res.status, body: await res.text() };
 		},
-		url
+		// Prefixed: this helper's URL is a literal at the CALL site, so it
+		// never passes through `browserFetch` where the base path is applied.
+		// Left bare it requested `/api/admin/...` at the origin and 404'd.
+		withBasePath(url)
 	);
 	if (!result.ok) {
 		throw new Error(`admin fetch ${url} failed: HTTP ${result.status} — ${result.body}`);

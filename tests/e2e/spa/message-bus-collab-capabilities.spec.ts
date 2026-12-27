@@ -47,7 +47,7 @@
 import type { Page } from '@playwright/test';
 
 import { test, expect, uiLogin, TEST_ADMIN } from './coverage-helpers';
-import { apiCreateFolder } from './helpers';
+import { apiCreateFolder, withBasePath } from './helpers';
 
 type BusChainSnapshot = {
 	ok: boolean;
@@ -106,7 +106,10 @@ async function postJson(
 			});
 			return { ok: res.ok, status: res.status, body: await res.text() };
 		},
-		{ url, payload: JSON.stringify(body) }
+		// Prefixed: `url` is a literal at the call site (`/api/admin/users`),
+		// so it never passes through `browserFetch` where the base path is
+		// applied. Left bare it requested the origin and 404'd.
+		{ url: withBasePath(url), payload: JSON.stringify(body) }
 	);
 }
 
@@ -118,13 +121,15 @@ async function uploadMarkdown(
 ): Promise<string> {
 	const b64 = Buffer.from(body).toString('base64');
 	const res = await tab.evaluate(
-		async ({ b64, name, folderId }) => {
+		// `url` computed outside — FormData means no `browserFetch`, so the
+		// base path has to be applied at the call site.
+		async ({ b64, name, folderId, url }) => {
 			const csrf = document.cookie.match(/(?:^|; )oxicloud_csrf=([^;]+)/)?.[1] ?? '';
 			const binary = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
 			const form = new FormData();
 			form.set('folder_id', folderId);
 			form.set('file', new Blob([binary], { type: 'text/markdown' }), name);
-			const r = await fetch('/api/files/upload', {
+			const r = await fetch(url, {
 				method: 'POST',
 				credentials: 'same-origin',
 				headers: csrf ? { 'x-csrf-token': csrf } : {},
@@ -132,7 +137,7 @@ async function uploadMarkdown(
 			});
 			return { ok: r.ok, status: r.status, body: await r.text() };
 		},
-		{ b64, name, folderId }
+		{ b64, name, folderId, url: withBasePath('/api/files/upload') }
 	);
 	if (!res.ok) throw new Error(`upload failed: ${res.status} ${res.body}`);
 	const parsed = JSON.parse(res.body) as { id?: string; file?: { id: string } };

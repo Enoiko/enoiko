@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { test, expect } from './coverage-helpers';
-import { apiLogin, apiCreateFolder, apiUploadFile } from './helpers';
+import { apiLogin, apiCreateFolder, apiUploadFile, E2E_BASE_PATH } from './helpers';
 
 /**
  * Music route — playlist lifecycle, the add-tracks dialog, and the audio player
@@ -30,23 +30,26 @@ test.beforeEach(async ({ page }) => {
  */
 test.afterEach(async ({ page }) => {
   await page
-    .evaluate(async () => {
+    // `base` passed in: this runs in the PAGE, where `withBasePath` is not
+    // reachable, and a bare `/api/...` requests the origin rather than the
+    // prefix. Empty string in a normal run.
+    .evaluate(async (base) => {
       const csrf = document.cookie.match(/(?:^|; )oxicloud_csrf=([^;]+)/)?.[1] ?? '';
-      const r = await fetch('/api/playlists', { credentials: 'same-origin' });
+      const r = await fetch(`${base}/api/playlists`, { credentials: 'same-origin' });
       if (!r.ok) return;
       const rows = (await r.json()) as Array<{ id: string; name: string }>;
       await Promise.all(
         rows
           .filter((p) => /^PL[a-z0-9]*-\d{13}-\d+$/.test(p.name))
           .map((p) =>
-            fetch(`/api/playlists/${p.id}`, {
+            fetch(`${base}/api/playlists/${p.id}`, {
               method: 'DELETE',
               credentials: 'same-origin',
               headers: csrf ? { 'x-csrf-token': csrf } : {},
             }),
           ),
       );
-    })
+    }, E2E_BASE_PATH)
     // A test that closed the page or navigated off-origin cannot be cleaned up
     // from here, and failing the cleanup would mask the real failure.
     .catch(() => {});

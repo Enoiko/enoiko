@@ -7,6 +7,7 @@ import {
   apiLogin,
   apiTrashFile,
   apiTrashFolder,
+  E2E_BASE_PATH,
 } from "./helpers";
 
 /**
@@ -232,10 +233,12 @@ async function serverFile(
   fileName: string,
 ): Promise<{ id: string; modified_at: string } | undefined> {
   return page.evaluate(
-    async ({ folderId, fileName }) => {
+    async ({ folderId, fileName, base }) => {
       // Session-cookie auth, same as `browserFetch` in helpers.ts; a GET
-      // needs no CSRF header.
-      const res = await fetch(`/api/folders/${folderId}/resources?limit=50`, {
+      // needs no CSRF header. `base` is passed in because this runs in the
+      // PAGE, where `withBasePath` is not reachable — a bare `/api/...`
+      // requests the origin rather than the prefix. Empty in a normal run.
+      const res = await fetch(`${base}/api/folders/${folderId}/resources?limit=50`, {
         credentials: "same-origin",
       });
       if (!res.ok) throw new Error(`listing failed: ${res.status}`);
@@ -247,7 +250,7 @@ async function serverFile(
         ? { id: hit.resource.id, modified_at: hit.resource.modified_at }
         : undefined;
     },
-    { folderId, fileName },
+    { folderId, fileName, base: E2E_BASE_PATH },
   );
 }
 

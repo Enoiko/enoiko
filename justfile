@@ -725,6 +725,49 @@ frontend-check: front-design
 front-test: fe-build-e2e
     cd tests/e2e && npm run test:coverage
 
+# End-to-end Playwright under a URL BASE PATH (#189) — the happy path.
+#
+# One server, booted with `OXICLOUD_BASE_PATH=/cloud`; the prefix is boot-time
+# config, so this REPLACES a normal run rather than running beside it. Narrowed
+# to the basic specs on purpose: the prefix is exercised by the shell, the API
+# client, the service-worker scope, the locale fetch and one write through the
+# UI, all of which the basic set already drives. The rest re-tests product
+# behaviour that has nothing to do with the prefix.
+#
+# The project name in the output reads `chromium-base-path` — if it says plain
+# `chromium`, the env var did not reach the config and the run is exercising
+# the UNPREFIXED app, which passes while proving nothing.
+#
+# Playwright e2e happy path under OXICLOUD_BASE_PATH=/cloud.
+front-test-base-path: fe-build-e2e
+    cd tests/e2e && npm run test:base-path
+
+# Every spec under the base path. Slower, and expected to FAIL on the
+# message-bus specs until the SharedWorker builds its WebSocket URL with the
+# prefix (`worker.ts` hardcodes `/api/rt/ws` off `self.location.host`), so a red
+# run here is a real finding rather than a harness problem.
+#
+# Every Playwright e2e spec under OXICLOUD_BASE_PATH=/cloud.
+front-test-base-path-all: fe-build-e2e
+    cd tests/e2e && npm run test:base-path:all
+
+# The message bus under a URL base path — `WsBusTransport` end to end.
+#
+# The message-bus specs are the only ones that drive the SharedWorker backend,
+# and they run ONLY with OXICLOUD_SHARED_WORKER_MODE=1. Combined with
+# E2E_BASE_PATH that gives the one combination nothing covered before, which is
+# how `worker.ts` came to build its WebSocket URL without the prefix: the bus
+# could not connect on a prefixed deployment, and because a dead socket falls
+# back to the `X-Server-Status` header-diff path, nothing reported it.
+#
+# The pure half of that derivation is pinned in
+# `frontend/src/lib/message-bus/ws-url.test.ts`, which is far cheaper to run —
+# this recipe is what proves the socket actually opens.
+#
+# Message-bus Playwright e2e under OXICLOUD_BASE_PATH=/cloud.
+front-test-base-path-bus: fe-build-e2e
+    cd tests/e2e && npm run test:base-path:bus
+
 # Frontend design-system guardrails — pure Node, no extra deps, run against the
 # SvelteKit frontend (frontend/). Locale completeness, dead-token report, and
 # brand-mark drift. For the full svelte-check/eslint/stylelint/prettier gate use
