@@ -364,8 +364,8 @@ Then `systemctl reload caddy` (or `caddy run --config /etc/caddy/Caddyfile` out 
 ### Serving under a subpath
 
 To serve Enoiko under a URL prefix instead of a (sub)domain root — e.g.
-`https://example.com/oxicloud` — set `OXICLOUD_BASE_PATH=/oxicloud` and include
-the prefix in `OXICLOUD_BASE_URL` (`https://example.com/oxicloud`). That is the
+`https://example.com/cloud` — set `OXICLOUD_BASE_PATH=/cloud` and include
+the prefix in `OXICLOUD_BASE_URL` (`https://example.com/cloud`). That is the
 whole configuration: the prefix is a runtime setting, so the same binary and the
 same frontend build serve any prefix, and changing it is a restart.
 
@@ -375,18 +375,18 @@ The frontend carries no prefix. Its asset URLs are relative and the shell's
 too old to carry the tag fails the boot with a rebuild hint.
 
 The proxy must forward the prefix **unstripped** — the server expects to see
-`/oxicloud/...` on the wire:
+`/cloud/...` on the wire:
 
 ::: code-group
 
 ```nginx [nginx]
-location /oxicloud {
+location /cloud {
     # No trailing slash on either side: the prefix is passed through as-is.
     proxy_pass http://127.0.0.1:8086;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-Forwarded-Host $host;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    # WebSocket upgrade for /oxicloud/api/rt/ws (message bus)
+    # WebSocket upgrade for /cloud/api/rt/ws (message bus)
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
@@ -400,20 +400,97 @@ ProxyPreserveHost On
 RequestHeader set X-Forwarded-Proto "https"
 
 # WebSocket upgrade (message bus) — upgrade=websocket handles it in-place
-ProxyPass        /oxicloud http://127.0.0.1:8086/oxicloud upgrade=websocket
-ProxyPassReverse /oxicloud http://127.0.0.1:8086/oxicloud
+ProxyPass        /cloud http://127.0.0.1:8086/cloud upgrade=websocket
+ProxyPassReverse /cloud http://127.0.0.1:8086/cloud
 ```
 
 :::
 
-The Caddy equivalent is `handle_path /oxicloud/* { reverse_proxy 127.0.0.1:8086 }` inside the site block; for Traefik, add a `PathPrefix(\`/oxicloud\`)` matcher to the router rule.
+The Caddy equivalent is `handle_path /cloud/* { reverse_proxy 127.0.0.1:8086 }` inside the site block; for Traefik, add a `PathPrefix(\`/cloud\`)` matcher to the router rule.
 
-Known limitation: RFC 6764 requires the CalDAV/CardDAV **autodiscovery**
-endpoints `/.well-known/caldav` and `/.well-known/carddav` at the domain
-root, which a subpath deployment cannot own. DAV clients still work when
-given the full URL (`https://example.com/oxicloud/caldav/...`); to keep
-autodiscovery, have the proxy redirect the two well-known paths to the
-prefixed ones.
+### Which paths move with the prefix, and which do not
+
+Almost everything moves. Three surfaces do not, because something outside
+Enoiko has the path hardcoded and cannot be told about `OXICLOUD_BASE_PATH`:
+
+| path | where it answers | why |
+|---|---|---|
+| `/.well-known/caldav`, `/.well-known/carddav` | origin **and** prefix | RFC 6764 has clients probe the host root — they are given a host, not a path. Also answered under the prefix, which is where NextCloud's own setup check looks. |
+| `/health`, `/ready` | origin **and** prefix | the container image's `HEALTHCHECK` runs `wget http://127.0.0.1:8086/health`; that path is baked into the image. |
+| `/metrics` | its own listener | `OXICLOUD_METRICS_LISTEN` is a separate socket, so the prefix never applies. |
+| everything else — `/api`, `/webdav`, `/caldav`, `/carddav`, `/remote.php`, `/ocs`, `/status.php`, the SPA | prefix only | install-relative by design. NextCloud ships subdirectory installs too, and its clients take a server URL *with* a path, so `https://example.com/cloud` is what you give them. |
+
+The well-known endpoints are **redirect stubs**, as RFC 6764 requires: they
+answer `301` with `Location: /cloud/caldav/`, naming the real collection
+under your prefix. Nothing is served at the origin except those redirects and
+the two probes.
+
+### What this means for the proxy
+
+Enoiko answering at the origin is not enough on its own — **the proxy decides
+what reaches Enoiko at all**. The `location /cloud` block above forwards
+only the prefix, so a client probing `https://example.com/.well-known/caldav`
+never gets there and autodiscovery fails. Forward those two paths as well:
+
+::: code-group
+
+```nginx [nginx]
+# DAV autodiscovery. Enoiko answers these at the origin and the redirect it
+# returns already carries the prefix, so a plain proxy_pass is enough — no
+# rewrite needed. Omit this block and clients must be given the full
+# collection URL by hand.
+location ^~ /.well-known/ {
+    proxy_pass http://127.0.0.1:8086;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Host $host;
+}
+```
+
+```apache [Apache]
+ProxyPass        /.well-known/caldav  http://127.0.0.1:8086/.well-known/caldav
+ProxyPassReverse /.well-known/caldav  http://127.0.0.1:8086/.well-known/caldav
+ProxyPass        /.well-known/carddav http://127.0.0.1:8086/.well-known/carddav
+ProxyPassReverse /.well-known/carddav http://127.0.0.1:8086/.well-known/carddav
+```
+
+:::
+
+If something else already owns `/.well-known/` on that origin, leave it alone
+and give DAV clients the full collection URL
+(`https://example.com/cloud/caldav/`) instead — autodiscovery is a
+convenience, not a requirement.
+
+Container probes need no proxy rule: Docker and Kubernetes reach the container
+directly, where the origin is the container's own port. Point an *external*
+monitor at `https://example.com/cloud/ready`, which answers too.
+
+Verify a prefixed deployment with:
+
+```bash
+curl -si https://example.com/.well-known/caldav | grep -i location
+#   location: /cloud/caldav/
+
+curl -s  https://example.com/cloud/api/config | head -c 40
+curl -si https://example.com/.well-known/carddav | head -1
+```
+
+If the first returns `404`, the proxy is not forwarding `/.well-known/`; if it
+returns a `Location` without your prefix, `OXICLOUD_BASE_PATH` is not set on
+the server process.
+
+### DNS-based autodiscovery
+
+RFC 6764 also defines SRV/TXT records, and the TXT record carries the context
+path — so under a prefix it must name it:
+
+```dns
+_caldavs._tcp.example.com.  SRV 0 1 443 example.com.
+_caldavs._tcp.example.com.  TXT "path=/cloud/caldav/"
+```
+
+These are DNS records, not server configuration; Enoiko cannot publish them
+for you. Without the `path=` value, clients that use SRV discovery fall back
+to the origin root and find nothing.
 
 ## Outbound TLS and Trust Store
 

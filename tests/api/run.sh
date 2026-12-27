@@ -62,6 +62,12 @@ source "$API_DIR/test.env"
 # Derive server port from base_url (e.g. http://localhost:8087 → 8087)
 SERVER_PORT="${base_url##*:}"
 
+# The origin without any prefix. `base_url` absorbs OXICLOUD_BASE_PATH in the
+# scenario below, but RFC 6764 discovery answers at the ORIGIN root, so a file
+# that asserts on it needs the unprefixed form. Identical to `base_url` in
+# every other run, which is what keeps the variable safe to pass always.
+origin_url="$base_url"
+
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 log()  { echo "[api-test] $*"; }
@@ -887,6 +893,7 @@ hurl --variables-file "$API_DIR/test.env" --file-root "$REPO_ROOT/tests" --test 
   --variable "mount_mtime_file=$MOUNT_FIXTURE_MTIME_FILE" \
   --variable "link_expiry_mid=$LINK_EXPIRY_MID" \
   --variable "base_url=$base_url" \
+  --variable "origin_url=$origin_url" \
   "${SELECTED_HURL[@]}"
 
 #bash "$API_DIR/dedup_bulk_upload.sh"

@@ -156,3 +156,150 @@ Authorization: Bearer {{guest_token}}
 Depth: 0
 
 HTTP 403
+
+# ── RFC 6764 discovery stays at the ORIGIN root ──────────────────────────────
+#
+# A CalDAV client is given a HOST, not a path, and probes
+# `https://host/.well-known/caldav` — never `https://host/{base}/.well-known/…`.
+# The discovery routers used to be merged into the app router, which the
+# base-path `nest` then prefixed along with everything else, so the only
+# answering path moved under the prefix and discovery failed on every prefixed
+# deployment: users had to paste collection URLs by hand.
+#
+# Both halves are pinned here, because the fix is only half a fix without the
+# second: the PATH is the origin's, and the LOCATION carries the prefix.
+# `{{origin_url}}` is `{{base_url}}` minus OXICLOUD_BASE_PATH — see run.sh.
+GET {{origin_url}}/.well-known/caldav
+[Options]
+location: false
+
+HTTP 301
+[Asserts]
+header "Location" == "/oxi/caldav/"
+
+GET {{origin_url}}/.well-known/carddav
+[Options]
+location: false
+
+HTTP 301
+[Asserts]
+header "Location" == "/oxi/carddav/"
+
+# ── …and ALSO under the prefix ───────────────────────────────────────────────
+#
+# Both locations are probed, so serving only one is half a fix in either
+# direction. The first attempt at the fix above hoisted the routers out of the
+# base-path nest entirely, which moved the 404 rather than removing it: clients
+# were served, and NextCloud's setup check — which requests the PREFIXED
+# `{base}/.well-known/carddav` whatever its `overwritewebroot` says — was not.
+# The Location is identical; only the path differs.
+GET {{base_url}}/.well-known/caldav
+[Options]
+location: false
+
+HTTP 301
+[Asserts]
+header "Location" == "/oxi/caldav/"
+
+GET {{base_url}}/.well-known/carddav
+[Options]
+location: false
+
+HTTP 301
+[Asserts]
+header "Location" == "/oxi/carddav/"
+
+
+# ── Container probes stay at the ORIGIN root ─────────────────────────────────
+#
+# `Dockerfile`'s HEALTHCHECK runs `wget http://127.0.0.1:8086/health` and
+# `docker-compose.yml` probes `/ready`. Both paths are compiled into the image
+# and cannot read OXICLOUD_BASE_PATH, so when the nest moved these under the
+# prefix the healthcheck failed forever: Docker marked a correctly-serving
+# container unhealthy and the orchestrator restarted it, on a loop, with
+# nothing in the logs naming the prefix.
+#
+# That makes this the most consequential of the root-anchored surfaces — the
+# others cost discovery or compatibility, this one costs availability — and the
+# cheapest to regress, since `create_health_routes` looks root-mounted at its
+# own call site and only `main.rs` reveals the nest.
+GET {{origin_url}}/health
+
+HTTP 200
+
+GET {{origin_url}}/ready
+
+HTTP 200
+
+# Also under the prefix, for a probe routed through the proxy rather than
+# aimed at the container. Same handlers, so only the path differs.
+GET {{base_url}}/health
+
+HTTP 200
+
+GET {{base_url}}/ready
+
+HTTP 200
+
+
+# ── The API itself answers under the prefix ──────────────────────────────────
+#
+# `/api/config` is the discovery endpoint the SPA fetches BEFORE login, so it
+# is the first prefixed request a browser makes and the one whose failure looks
+# like "the whole app is broken" rather than like a routing bug. Public by
+# design — no credential here on purpose.
+#
+# `$.auth` mirrors the load-bearing pin in `auth_config_discovery.hurl`: the
+# shape, not instance-specific values.
+GET {{base_url}}/api/config
+
+HTTP 200
+[Asserts]
+jsonpath "$.auth" exists
+
+# And not at the origin, for the same reason as the NextCloud paths below: the
+# API moves with the install.
+GET {{origin_url}}/api/config
+
+HTTP 404
+
+
+# ── NextCloud compat follows the PREFIX, and only the prefix ─────────────────
+#
+# The mirror image of the `.well-known` pins above, and the distinction is
+# deliberate rather than an inconsistency:
+#
+# - `.well-known/*` is anchored to the ORIGIN by RFC 8615, because a client is
+#   handed a host and probes there. Hence both paths above.
+# - NextCloud is anchored to the INSTALL. NextCloud itself ships subdirectory
+#   installs (`overwritewebroot`), and its clients take a server URL WITH a
+#   path and append `/status.php` and `/remote.php/dav/…` to it. A client
+#   pointed at `https://host/oxi` therefore finds these exactly here.
+#
+# Pulling NextCloud to the origin root would DIVERGE from the clients we claim
+# compatibility with, so the 404s below are the assertion, not a gap.
+# Assertions mirror `nc_status_capabilities.hurl` A1 and A2.
+GET {{base_url}}/status.php
+
+HTTP 200
+[Asserts]
+jsonpath "$.installed"     == true
+jsonpath "$.maintenance"   == false
+jsonpath "$.productname"   == "Enoiko"
+
+GET {{base_url}}/index.php/204
+
+HTTP 204
+[Asserts]
+bytes count == 0
+
+# …and NOT at the origin. The SPA fallback lives inside the nested router, so
+# nothing at the origin root answers these — which is what lets an unrelated
+# app own `/` on the same host.
+GET {{origin_url}}/status.php
+
+HTTP 404
+
+GET {{origin_url}}/index.php/204
+
+HTTP 404
