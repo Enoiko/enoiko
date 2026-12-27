@@ -35,9 +35,9 @@ use crate::infrastructure::services::webdav_dead_property_store::ResourceRef;
 use crate::interfaces::api::handlers::dav_paths::{find_create_target, find_resource};
 use crate::interfaces::api::handlers::dav_preconditions::DavPreconditions;
 use crate::interfaces::api::handlers::webdav_handler::{
-    PROPFIND_BATCH_SIZE, cas_write_patch, dead_props_for, enforce_native_lock, file_dead_props,
-    files_dead_props_map, folder_dead_props, folders_dead_props_map, mount_file_get_response,
-    parse_update_range, splice_patch_streams,
+    PROPFIND_BATCH_SIZE, cas_write_patch, dav_authz_target, dead_props_for, enforce_native_lock,
+    file_dead_props, files_dead_props_map, folder_dead_props, folders_dead_props_map,
+    mount_file_get_response, parse_update_range, splice_patch_streams,
 };
 use crate::interfaces::errors::AppError;
 use crate::interfaces::range_requests::{not_modified_response, range_response};
@@ -1408,15 +1408,12 @@ async fn handle_delete(
         //
         // Guarded by `is_empty` so an unconditional DELETE pays no extra
         // round trip; the arms below still take their own `Read` grant.
-        let target = match &resolved {
-            ResolvedResource::Folder(folder) => Resource::Folder(
-                Uuid::parse_str(&folder.id)
-                    .map_err(|_| AppError::not_found("Resource not found"))?,
-            ),
-            ResolvedResource::File(file) => Resource::File(
-                Uuid::parse_str(&file.id).map_err(|_| AppError::not_found("Resource not found"))?,
-            ),
+        let (id, is_folder) = match &resolved {
+            ResolvedResource::Folder(folder) => (folder.id.as_str(), true),
+            ResolvedResource::File(file) => (file.id.as_str(), false),
         };
+        let target = dav_authz_target(id, is_folder)
+            .ok_or_else(|| AppError::not_found("Resource not found"))?;
         state
             .authorization
             .require(Subject::User(user.id), Permission::Delete, target)

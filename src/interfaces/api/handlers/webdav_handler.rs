@@ -2185,6 +2185,34 @@ pub(crate) fn if_none_match_precondition_fails(header: &str, current_etag: Optio
     })
 }
 
+/// The AuthZ resource a DAV resource id names, for the conditional-DELETE
+/// gate on both file surfaces.
+///
+/// Not every resolved id is a UUID. An external-mount child is
+/// `ext:<mount_id>:<base64url(node_id)>` — the provider owns the node, so
+/// there is no row to grant on — and it is gated on its MOUNT ROOT, the same
+/// resource `FileManagementService::require_mount_perm` gates the delete
+/// itself on.
+///
+/// `None` means the id is neither, which a caller answers as 404.
+///
+/// Shared rather than written per surface: the first cut of the conditional
+/// DELETE (#989) read a failed UUID parse as "not found" in two copies of
+/// this logic, which would have answered 404 to every conditional DELETE
+/// inside a mount while the unconditional one kept working — a worse bug than
+/// the lost update the check exists to prevent.
+pub(crate) fn dav_authz_target(id: &str, is_folder: bool) -> Option<Resource> {
+    if let Ok(uuid) = Uuid::parse_str(id) {
+        return Some(if is_folder {
+            Resource::Folder(uuid)
+        } else {
+            Resource::File(uuid)
+        });
+    }
+    crate::domain::services::external_mount_id::parse_child_id(id)
+        .map(|child| Resource::Folder(child.mount_id))
+}
+
 pub(crate) fn if_match_precondition_fails(header: &str, current_etag: Option<&str>) -> bool {
     let v = header.trim();
     let Some(current) = current_etag else {
@@ -2829,16 +2857,12 @@ async fn handle_delete(
         //
         // Guarded by `is_empty` so an unconditional DELETE pays no extra
         // round trip: the common case is unchanged.
-        let target = match &resource {
-            ResolvedResource::Folder(folder) => Resource::Folder(
-                Uuid::parse_str(&folder.id)
-                    .map_err(|_| AppError::not_found(format!("Resource not found: {}", path)))?,
-            ),
-            ResolvedResource::File(file) => Resource::File(
-                Uuid::parse_str(&file.id)
-                    .map_err(|_| AppError::not_found(format!("Resource not found: {}", path)))?,
-            ),
+        let (id, is_folder) = match &resource {
+            ResolvedResource::Folder(folder) => (folder.id.as_str(), true),
+            ResolvedResource::File(file) => (file.id.as_str(), false),
         };
+        let target = dav_authz_target(id, is_folder)
+            .ok_or_else(|| AppError::not_found(format!("Resource not found: {}", path)))?;
         state
             .authorization
             .require(Subject::User(user.id), Permission::Delete, target)
@@ -4065,6 +4089,68 @@ mod tests {
             r#"W/"aaa", "bbb""#,
             Some("aaa")
         ));
+    }
+
+    // ── #989: the conditional-DELETE gate resolves a mount child ────
+    //
+    // The conditional DELETE needs an AuthZ target before it may compare
+    // ETags (412 decided first is an existence oracle). The first cut
+    // resolved that target with a bare `Uuid::parse_str(...)` and read a
+    // parse failure as "not found" — but an external-mount child's id is
+    // `ext:<mount_id>:<base64url(node_id)>`, never a UUID, because the
+    // provider owns the node and there is no row to grant on. So every
+    // CONDITIONAL delete inside a mount would have answered 404 while the
+    // unconditional one kept working: a fix that breaks a working path is
+    // worse than the lost update it prevents.
+    //
+    // The id→resource mapping is what decides this, so it is pinned here
+    // rather than through a handler: the gate is one function
+    // (`dav_authz_target`) shared by both file surfaces, and the bug was
+    // two copies of it disagreeing with `require_mount_perm` about what a
+    // mount child's id means.
+
+    #[test]
+    fn dav_authz_target_gates_a_mount_child_on_its_mount_root() {
+        let mount = Uuid::new_v4();
+        let child =
+            crate::domain::services::external_mount_id::encode_child_id(mount, "reports/q3.xlsx");
+
+        // Both kinds resolve to the MOUNT ROOT, which is the resource
+        // `FileManagementService::require_mount_perm` grants on — not to a
+        // File/Folder of the child's own, which does not exist.
+        assert_eq!(
+            dav_authz_target(&child, false),
+            Some(Resource::Folder(mount)),
+            "a mount child file must gate on its mount root, not 404"
+        );
+        assert_eq!(
+            dav_authz_target(&child, true),
+            Some(Resource::Folder(mount)),
+            "and a mount child folder likewise"
+        );
+    }
+
+    #[test]
+    fn dav_authz_target_maps_native_ids_by_kind() {
+        let id = Uuid::new_v4();
+        assert_eq!(
+            dav_authz_target(&id.to_string(), true),
+            Some(Resource::Folder(id))
+        );
+        assert_eq!(
+            dav_authz_target(&id.to_string(), false),
+            Some(Resource::File(id))
+        );
+    }
+
+    #[test]
+    fn dav_authz_target_refuses_an_id_that_is_neither() {
+        // Only a genuinely unparseable id yields `None`, which the callers
+        // answer as 404. An `ext:` id that does not decode is one of these —
+        // the point is that the mount SCHEME alone is not enough.
+        assert_eq!(dav_authz_target("not-an-id", false), None);
+        assert_eq!(dav_authz_target("ext:not-a-uuid:dG9rZW4", false), None);
+        assert_eq!(dav_authz_target("", true), None);
     }
 
     // ── #915: Drive-scoped WebDAV lock enforcement ──────────────────
