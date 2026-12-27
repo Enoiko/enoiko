@@ -690,6 +690,11 @@ HURL_FILES=( \
   "$API_DIR/calendar_sync_collection.hurl" \
   "$API_DIR/dav_preconditions.hurl" \
   "$API_DIR/dav_put_atomic.hurl" \
+  # Beside dav_preconditions.hurl because they exercise the same engine
+  # from the other end: that one pins the parsing and comparison rules,
+  # this one pins that the FILE surfaces (WebDAV, NextCloud) actually
+  # consult it on DELETE — which for a long time they did not.
+  "$API_DIR/webdav_conditional_delete.hurl" \
   "$API_DIR/dav_ctag_maintained.hurl" \
   "$API_DIR/playlists.hurl" \
   # Adjacent to playlists.hurl because it drives the same
