@@ -1,5 +1,5 @@
 import { test, expect } from './coverage-helpers';
-import { apiLogin } from './helpers';
+import { apiLogin, E2E_BASE_PATH } from './helpers';
 
 /**
  * Error envelope — SPA-side companion to `tests/api/error_shape_normalized.hurl`.
@@ -41,12 +41,15 @@ test('admin job trigger — 404 on nonexistent name carries the normalized ApiEr
   // The CSRF double-submit cookie `oxicloud_csrf` is set at login; mirror
   // it into the `X-CSRF-Token` header so csrf_middleware doesn't 403
   // before we reach the handler. See frontend/src/lib/api/csrf.ts.
-  const body = await page.evaluate(async () => {
+  // `base` passed in: this runs in the PAGE, where `withBasePath` is not
+  // reachable, and a bare `/api/...` requests the origin rather than the
+  // prefix. Empty string in a normal run.
+  const body = await page.evaluate(async (base) => {
     const match = document.cookie
       .split('; ')
       .find((row) => row.startsWith('oxicloud_csrf='));
     const csrfToken = match ? (match.split('=')[1] ?? '') : '';
-    const res = await fetch('/api/admin/jobs/nonexistent-job-name/trigger', {
+    const res = await fetch(`${base}/api/admin/jobs/nonexistent-job-name/trigger`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -56,7 +59,7 @@ test('admin job trigger — 404 on nonexistent name carries the normalized ApiEr
       credentials: 'same-origin'
     });
     return { status: res.status, body: await res.json() };
-  });
+  }, E2E_BASE_PATH);
   expect(body.status).toBe(404);
   // Four-field shape. If any ONE of these is missing, the FE loses the
   // text it displays in the error toast.
@@ -118,16 +121,16 @@ test('OIDC backchannel-logout — 400 carries the OAuthErrorResponse shape, NOT 
   // normalize-errors sweep must NOT have promoted this endpoint to
   // ApiErrorBody. Pin that the shape stays OAuth-flavoured and that
   // the four ApiErrorBody fields do NOT appear.
-  const body = await page.evaluate(async () => {
+  const body = await page.evaluate(async (base) => {
     const params = new URLSearchParams({ logout_token: 'not.a.valid.jwt' });
-    const res = await fetch('/api/auth/oidc/backchannel-logout', {
+    const res = await fetch(`${base}/api/auth/oidc/backchannel-logout`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: params.toString(),
       credentials: 'omit'
     });
     return { status: res.status, body: await res.json() };
-  });
+  }, E2E_BASE_PATH);
   // 400 (OIDC configured, bad token) or 503 (OIDC not configured) —
   // both carry the OAuth shape.
   expect([400, 503]).toContain(body.status);

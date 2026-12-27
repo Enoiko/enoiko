@@ -1,4 +1,5 @@
 import { test, expect, uiLogin } from './coverage-helpers';
+import { E2E_BASE_PATH } from './helpers';
 
 /**
  * SPA · DPoP multi-tab coverage — Gate 8 follow-up.
@@ -43,14 +44,17 @@ test.describe('SPA · DPoP multi-tab', () => {
     // shared cookie + shared keypair combination actually authorised
     // an API call under DPoP=required against a bound session.
     const [uidA, uidB] = await Promise.all([
-      tabA.evaluate(async () => {
-        const res = await fetch('/api/auth/me', { credentials: 'same-origin' });
+      // `base` is passed in: these run in the PAGE, where `withBasePath` is
+      // not reachable, and a bare `/api/...` requests the origin rather than
+      // the prefix. Empty string in a normal run.
+      tabA.evaluate(async (base) => {
+        const res = await fetch(`${base}/api/auth/me`, { credentials: 'same-origin' });
         return res.ok ? ((await res.json()) as { id: string }).id : null;
-      }),
-      tabB.evaluate(async () => {
-        const res = await fetch('/api/auth/me', { credentials: 'same-origin' });
+      }, E2E_BASE_PATH),
+      tabB.evaluate(async (base) => {
+        const res = await fetch(`${base}/api/auth/me`, { credentials: 'same-origin' });
         return res.ok ? ((await res.json()) as { id: string }).id : null;
-      })
+      }, E2E_BASE_PATH)
     ]);
     expect(uidA).not.toBeNull();
     expect(uidB).toBe(uidA);
@@ -71,14 +75,14 @@ test.describe('SPA · DPoP multi-tab', () => {
     // does after a successful server logout are (a) wipe DPoP
     // state (moot here since tab A is about to close/redirect) and
     // (b) broadcast, which is exactly what we simulate.
-    await tabA.evaluate(async () => {
+    await tabA.evaluate(async (base) => {
       const csrf =
         document.cookie
           .split(';')
           .map((c) => c.trim())
           .find((c) => c.startsWith('oxicloud_csrf='))
           ?.slice('oxicloud_csrf='.length) ?? '';
-      const res = await fetch('/api/auth/logout', {
+      const res = await fetch(`${base}/api/auth/logout`, {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json', 'x-csrf-token': csrf },
@@ -89,7 +93,7 @@ test.describe('SPA · DPoP multi-tab', () => {
         kind: 'session_cleared',
         at: Date.now()
       });
-    });
+    }, E2E_BASE_PATH);
 
     // Tab B should navigate to /login on its own. No API call
     // needed — the BroadcastChannel handler in the root layout

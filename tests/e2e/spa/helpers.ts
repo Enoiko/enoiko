@@ -1,4 +1,4 @@
-import { test as base, Page, expect } from '@playwright/test';
+import { test as base, Browser, BrowserContext, Page, expect } from '@playwright/test';
 import { startStack, Stack } from '../fixtures/enoiko-stack';
 
 /**
@@ -8,6 +8,89 @@ import { startStack, Stack } from '../fixtures/enoiko-stack';
  * and this fixture is an inert pass-through.
  */
 const USE_CONTAINERS = process.env.OXICLOUD_E2E_CONTAINERS === '1';
+
+/**
+ * URL base path under test (#189). Empty for a normal run; `/cloud` when
+ * `E2E_BASE_PATH` is set, matching the server the config then boots.
+ *
+ * Two places need it, and BOTH are load-bearing — getting either wrong
+ * produces a green run that proves nothing:
+ *
+ *  1. `page.goto`. Playwright resolves paths with `new URL(path, baseURL)`,
+ *     and a leading-slash path replaces the whole path — so `goto('/login')`
+ *     reaches the ORIGIN, not `{base}/login`, however `baseURL` is written.
+ *     Without the rewrite below, a prefixed run exercises the unprefixed app.
+ *  2. `browserFetch`. It issues a RAW `fetch(url)` inside `page.evaluate`
+ *     rather than going through the SPA's `apiFetch`, so it never sees
+ *     `withBase` and would request `/api/...` at the origin.
+ *
+ * Note what (2) means for what a helper can prove: a URL this file builds says
+ * nothing about the URL the FRONTEND builds. Anything asserting that the SPA
+ * honours the prefix has to drive the UI — see `base-path.spec.ts`.
+ */
+export const E2E_BASE_PATH = process.env.E2E_BASE_PATH ? '/cloud' : '';
+
+/**
+ * Prefix a root-relative path with the base path under test.
+ *
+ * Exported because a handful of specs run their own `page.evaluate` with a
+ * hardcoded `fetch('/api/...')` instead of going through `browserFetch` —
+ * those 404 under a prefix and need this at the call site. They are only
+ * reached by `E2E_BASE_PATH=all`: `dpop-multi-tab`, `error-envelope`, `music`,
+ * `upload-drop` and the three `message-bus-collab-*` specs.
+ */
+export function withBasePath(url: string): string {
+  return E2E_BASE_PATH && url.startsWith('/') ? `${E2E_BASE_PATH}${url}` : url;
+}
+
+/**
+ * Pages whose `goto` already carries the base-path rewrite.
+ *
+ * Both the `browser` and `page` fixtures apply it, and Playwright chains them:
+ * its own `context` fixture calls `browser.newContext()` (ours) and its `page`
+ * fixture calls `context.newPage()` (ours). So the DEFAULT page reached the
+ * `page` fixture already patched and took a SECOND prefix —
+ * `/cloud/cloud/admin`.
+ *
+ * Nothing announced it. The SPA fallback serves the shell for any unmatched
+ * path, so the app rendered, auth succeeded, every API call was correctly
+ * prefixed, and the only symptom was the route's own testids never existing.
+ *
+ * Guarded on page identity rather than by dropping one of the two call sites,
+ * because which fixture sees a given page first is a Playwright internal.
+ */
+const PREFIXED_GOTO = new WeakSet<Page>();
+
+/** Rewrite root-relative navigations on `page`, at most once. */
+function prefixGoto(page: Page): void {
+  if (!E2E_BASE_PATH || PREFIXED_GOTO.has(page)) return;
+  PREFIXED_GOTO.add(page);
+  const goto = page.goto.bind(page);
+  page.goto = ((url: string, opts?: Parameters<Page['goto']>[1]) =>
+    goto(withBasePath(url), opts)) as Page['goto'];
+}
+
+/**
+ * Is `pathname` the app's login route? Prefix included.
+ *
+ * Navigation is rewritten by the `page` fixture, but a bare
+ * `pathname.startsWith('/login')` ASSERTION is still wrong under a prefix —
+ * `/cloud/login` does not start with `/login`. Both uses in `apiLogin` read as
+ * "are we still on the login page", and both inverted silently:
+ *
+ *  - the idempotence check decided a fresh context was already signed in, and
+ *    cleared cookies and storage on every call;
+ *  - the post-login wait's predicate was true BEFORE the submit, so it
+ *    returned instantly and `apiLogin` handed back an unauthenticated page.
+ *    The API call that followed got `401 "Token not provided"` while the
+ *    server's audit log recorded the login succeeding a moment later — a race
+ *    that reads exactly like a product bug and is not one.
+ *
+ * With no prefix this is `startsWith('/login')`, as before.
+ */
+function isLoginPath(pathname: string): boolean {
+  return pathname.startsWith(`${E2E_BASE_PATH}/login`);
+}
 
 type WorkerFixtures = {
   /** The per-worker isolated stack, or `null` in the legacy webServer flow. */
@@ -55,7 +138,50 @@ export const test = base.extend<object, WorkerFixtures>({
         await use(stack ? stack.baseURL : testInfo.project.use.baseURL);
     },
 
+    /**
+     * Prefix navigations on pages the specs create THEMSELVES.
+     *
+     * Several specs open extra tabs with `browser.newContext().newPage()` to
+     * drive a second caller — the whole point of the collab and multi-tab
+     * suites. Those pages never pass through the `page` fixture below, so the
+     * rewrite there does not reach them: `tab.goto('/files')` went to the
+     * ORIGIN on a prefixed server, the SPA shell was not served, and the test
+     * waited for UI that would never render until it timed out. It also
+     * explains a stray non-Mac user agent in the server log — a bare
+     * `newContext()` gets Chromium's default UA rather than the project's
+     * `devices['Desktop Chrome']`.
+     *
+     * Patching `newPage` on the context covers every such page without a
+     * single spec change, which matters: the alternative is remembering the
+     * prefix at each of a dozen call sites, and the ones that forget fail as
+     * a two-minute timeout rather than as anything that names the cause.
+     */
+    browser: async ({ browser }, use) => {
+        if (!E2E_BASE_PATH) {
+            await use(browser);
+            return;
+        }
+        const newContext = browser.newContext.bind(browser);
+        browser.newContext = (async (...args: Parameters<Browser['newContext']>) => {
+            const context = await newContext(...args);
+            const newPage = context.newPage.bind(context);
+            context.newPage = (async () => {
+                const page = await newPage();
+                prefixGoto(page);
+                return page;
+            }) as BrowserContext['newPage'];
+            return context;
+        }) as Browser['newContext'];
+        await use(browser);
+    },
+
     page: async ({ page }, use) => {
+        // Prefix root-relative navigations in base-path mode, so every spec
+        // written as `page.goto('/login')` lands under the prefix instead of
+        // at the origin. See `E2E_BASE_PATH` above for why `baseURL` alone
+        // cannot do this. Idempotent: this page usually arrives already
+        // patched via the `browser` fixture — see `PREFIXED_GOTO`.
+        prefixGoto(page);
         const jsErrors: Error[] = [];
         page.on('pageerror', (err) => jsErrors.push(err));
         await use(page);
@@ -142,7 +268,7 @@ export async function apiLogin(page: Page, admin = TEST_ADMIN): Promise<void> {
   await page.goto('/login');
   await page.waitForLoadState('networkidle');
 
-  if (!new URL(page.url()).pathname.startsWith('/login')) {
+  if (!isLoginPath(new URL(page.url()).pathname)) {
     // SPA redirected away → we're already signed in. Identify who.
     const probe = await browserFetch(page, { url: '/api/auth/me', method: 'GET' });
     if (probe.ok) {
@@ -183,7 +309,7 @@ export async function apiLogin(page: Page, admin = TEST_ADMIN): Promise<void> {
   // any post-login destination that ISN'T `/login` itself. The
   // 15s ceiling covers the OPAQUE-post-migration path: WASM load
   // + KE1 + KE3 + Argon2id.
-  await page.waitForURL((url) => !url.pathname.startsWith('/login'), {
+  await page.waitForURL((url) => !isLoginPath(url.pathname), {
     timeout: 15_000,
     waitUntil: 'commit'
   });
@@ -277,7 +403,11 @@ async function browserFetch(
       });
       return { ok: res.ok, status: res.status, body: await res.text() };
     },
-    init,
+    // The one place every `api*` helper's URL passes through, so prefixing
+    // here covers all of them. The in-page `fetch` is raw — it never sees the
+    // SPA's `withBase` — so without this a prefixed run requests `/api/...`
+    // at the origin and every seeding helper 404s.
+    { ...init, url: withBasePath(init.url) },
   );
 }
 
@@ -509,15 +639,20 @@ export async function apiUploadFile(
   // type header itself, so we deliberately don't pass a Content-
   // Type in the fetch init (would collide).
   const b64 = file.body.toString('base64');
+  // The URL is computed OUTSIDE the evaluate and passed in: this upload needs
+  // `FormData`, which `browserFetch` cannot express, so it is the one `api*`
+  // helper that does not inherit that function's base-path prefixing. Left
+  // hardcoded it requested `/api/files/upload` at the origin and 404'd under a
+  // prefix — auth was fine, the path was not.
   const res = await page.evaluate(
-    async ({ b64, name, mimeType, folderId }) => {
+    async ({ b64, name, mimeType, folderId, url }) => {
       const csrf = document.cookie.match(/(?:^|; )oxicloud_csrf=([^;]+)/)?.[1] ?? '';
       const binary = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
       const blob = new Blob([binary], { type: mimeType });
       const form = new FormData();
       form.set('folder_id', folderId);
       form.set('file', blob, name);
-      const r = await fetch('/api/files/upload', {
+      const r = await fetch(url, {
         method: 'POST',
         credentials: 'same-origin',
         headers: csrf ? { 'x-csrf-token': csrf } : {},
@@ -525,7 +660,13 @@ export async function apiUploadFile(
       });
       return { ok: r.ok, status: r.status, body: await r.text() };
     },
-    { b64, name: file.name, mimeType: file.mimeType, folderId },
+    {
+      b64,
+      name: file.name,
+      mimeType: file.mimeType,
+      folderId,
+      url: withBasePath('/api/files/upload'),
+    },
   );
   if (!res.ok) throw new Error(`apiUploadFile(${file.name}) failed: ${res.status} ${res.body}`);
 }

@@ -40,7 +40,7 @@
 import type { Page } from '@playwright/test';
 
 import { test, expect, uiLogin, TEST_ADMIN } from './coverage-helpers';
-import { apiCreateFolder } from './helpers';
+import { apiCreateFolder, withBasePath } from './helpers';
 
 type BusChainSnapshot = {
 	ok: boolean;
@@ -87,7 +87,10 @@ async function adminFetch<T>(tab: Page, url: string): Promise<T> {
 			});
 			return { ok: res.ok, status: res.status, body: await res.text() };
 		},
-		url
+		// Prefixed: this helper's URL is a literal at the CALL site, so it
+		// never passes through `browserFetch` where the base path is applied.
+		// Left bare it requested `/api/admin/...` at the origin and 404'd.
+		withBasePath(url)
 	);
 	if (!result.ok) {
 		throw new Error(`admin fetch ${url} failed: HTTP ${result.status} — ${result.body}`);
@@ -104,14 +107,17 @@ async function uploadMarkdownReturningId(
 ): Promise<string> {
 	const b64 = Buffer.from(body).toString('base64');
 	const res = await page.evaluate(
-		async ({ b64, name, folderId }) => {
+		// `url` computed outside: this upload needs FormData so it cannot go
+		// through `browserFetch`, which is where every other helper picks up
+		// the base path. Hardcoded it 404s under a prefix.
+		async ({ b64, name, folderId, url }) => {
 			const csrf = document.cookie.match(/(?:^|; )oxicloud_csrf=([^;]+)/)?.[1] ?? '';
 			const binary = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
 			const blob = new Blob([binary], { type: 'text/markdown' });
 			const form = new FormData();
 			form.set('folder_id', folderId);
 			form.set('file', blob, name);
-			const r = await fetch('/api/files/upload', {
+			const r = await fetch(url, {
 				method: 'POST',
 				credentials: 'same-origin',
 				headers: csrf ? { 'x-csrf-token': csrf } : {},
@@ -119,7 +125,7 @@ async function uploadMarkdownReturningId(
 			});
 			return { ok: r.ok, status: r.status, body: await r.text() };
 		},
-		{ b64, name, folderId }
+		{ b64, name, folderId, url: withBasePath('/api/files/upload') }
 	);
 	if (!res.ok) throw new Error(`upload failed: ${res.status} ${res.body}`);
 	const parsed = JSON.parse(res.body) as { id: string } | { file: { id: string } };

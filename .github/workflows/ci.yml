@@ -1812,6 +1812,45 @@ jobs:
         env:
           BUILD_TARGET: release
 
+      # Same SPA, same binary, served under OXICLOUD_BASE_PATH=/cloud (#189).
+      # A STEP rather than a job: the prefix is boot-time config so the server
+      # has to restart either way, but a separate job would re-download the
+      # artifact, re-run `npm ci` and re-install browsers — minutes of setup to
+      # repeat work this job has already done, and more concurrent runners for
+      # a four-spec run.
+      #
+      # Happy path only. The prefix is exercised by the shell, the API client,
+      # the service-worker scope, the locale fetch and one folder creation
+      # through the UI; the remaining specs re-test product behaviour that has
+      # nothing to do with the prefix. `E2E_BASE_PATH=all` runs them locally
+      # (`just front-test-base-path-all`) and is expected to fail on the
+      # message-bus specs until the SharedWorker builds its WebSocket URL with
+      # the prefix.
+      #
+      # Runs AFTER the suite above and inherits its `.nyc_output` — see
+      # `spa/global-setup.ts`, which skips the coverage wipe for follow-on
+      # passes so this one does not discard the full suite's coverage.
+      - name: Run SPA e2e suite under a URL base path
+        working-directory: tests/e2e
+        run: npm run test:base-path
+        env:
+          BUILD_TARGET: release
+
+      # The message bus under the same prefix — the SharedWorker's
+      # `WsBusTransport`, which is the one transport that was broken by it
+      # (`worker.ts` built `wss://host/api/rt/ws`, dropping the prefix). The
+      # message-bus specs run only with OXICLOUD_SHARED_WORKER_MODE=1, so this
+      # combination is the only thing that exercises it; without this step the
+      # single known-broken component would also be the single untested one.
+      #
+      # Another step rather than a job, for the same reason as above: the
+      # artifact, `npm ci` and the browsers are already in place here.
+      - name: Run message-bus e2e suite under a URL base path
+        working-directory: tests/e2e
+        run: npm run test:base-path:bus
+        env:
+          BUILD_TARGET: release
+
       - name: Print server startup log
         if: always()
         run: cat tests/e2e/server-startup.log || echo "no server-startup.log produced"

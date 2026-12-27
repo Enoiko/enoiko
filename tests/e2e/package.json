@@ -8,6 +8,9 @@
     "test:coverage": "FORCE_COLOR=true npx playwright test -c playwright.coverage.config.ts && OXICLOUD_SHARED_WORKER_MODE=1 FORCE_COLOR=true npx playwright test -c playwright.coverage.config.ts",
     "test:coverage:per-tab": "FORCE_COLOR=true npx playwright test -c playwright.coverage.config.ts",
     "test:coverage:shared": "OXICLOUD_SHARED_WORKER_MODE=1 FORCE_COLOR=true npx playwright test -c playwright.coverage.config.ts",
+    "test:base-path": "E2E_BASE_PATH=1 FORCE_COLOR=true npx playwright test -c playwright.coverage.config.ts",
+    "test:base-path:all": "E2E_BASE_PATH=all FORCE_COLOR=true npx playwright test -c playwright.coverage.config.ts",
+    "test:base-path:bus": "E2E_BASE_PATH=1 OXICLOUD_SHARED_WORKER_MODE=1 FORCE_COLOR=true npx playwright test -c playwright.coverage.config.ts",
     "coverage:report": "node coverage-report.cjs e2e",
     "coverage:report:unit": "node coverage-report.cjs unit",
     "coverage:report:combined": "node coverage-report.cjs combined"

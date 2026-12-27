@@ -202,6 +202,90 @@ function serverCommand(): string {
 
 assertFreshBundle();
 
+/**
+ * URL base-path mode (#189). One server either way — the prefix is boot-time
+ * config, so a prefixed run replaces the normal one rather than running beside
+ * it.
+ *
+ *   (unset)              every spec, served at the origin — the default
+ *   E2E_BASE_PATH=1      the BASIC specs, served under `/cloud`
+ *   E2E_BASE_PATH=all    every spec, served under `/cloud`
+ *
+ * Basic is the default for a prefixed run because the prefix is exercised by
+ * the shell, the API client, the service worker and the locale fetch — all of
+ * which the basic set already drives. The remaining 40-odd specs re-test
+ * product behaviour that has nothing to do with the prefix, at the cost of the
+ * slowest specs in the suite.
+ */
+const BASE_PATH_MODE = process.env.E2E_BASE_PATH ?? '';
+export const BASE_PATH = BASE_PATH_MODE ? '/cloud' : '';
+const BASE_PATH_ALL = BASE_PATH_MODE === 'all';
+
+/**
+ * The happy path, plus the spec that asserts the prefix itself. Between them
+ * they cover every prefix-sensitive mechanism traced for #189: the `<base
+ * href>` the server stamps, the SPA's own API URLs, the service-worker scope
+ * (which must agree with `Service-Worker-Allowed`), the locale fetch through
+ * `fetchAsset`, and a WRITE through the real UI — reads can succeed while a
+ * mutation fails, since those carry CSRF and DPoP that a GET may not.
+ */
+const BASIC_SPECS = [
+  'base-path.spec.ts',
+  'login.spec.ts',
+  'appshell.spec.ts',
+  'files.spec.ts',
+];
+
+/**
+ * Which specs run, across the four combinations of the two mode switches.
+ *
+ * Written as a function because the nested ternary it replaced hid the case
+ * that mattered: `E2E_BASE_PATH` on its own NEVER reached the message-bus
+ * specs, not even with `=all` — so the one transport known to break under a
+ * prefix (`worker.ts` built its WebSocket URL without it) was the one thing
+ * nothing exercised.
+ *
+ *   SHARED_WORKER_MODE=1            → the message-bus specs (the only specs
+ *                                     that drive the SharedWorker backend),
+ *                                     at the origin or under a prefix
+ *                                     depending on E2E_BASE_PATH
+ *   E2E_BASE_PATH=1                 → the basic set, prefixed
+ *   E2E_BASE_PATH=all               → everything except the message-bus specs
+ *   (neither)                       → everything except the message-bus specs
+ *
+ * Shared-worker mode is checked FIRST: it names the only backend those specs
+ * exercise, so when it is on it decides the selection and the base path only
+ * decides where the server is mounted.
+ *
+ * To run ONE spec under a prefix, use `E2E_BASE_PATH=all` with the file as a
+ * CLI filter. A command-line filter INTERSECTS with `testMatch`, so
+ * `E2E_BASE_PATH=1 … spa/admin.spec.ts` selects nothing and reports "No tests
+ * found" — `=1` restricts to the basic set, which admin is not in. `=all`
+ * selects by `testIgnore` instead, so any spec outside the message-bus family
+ * can be filtered to.
+ */
+function specSelection(): { testMatch: string[] | RegExp } | { testIgnore: RegExp } {
+  if (SHARED_WORKER_MODE) return { testMatch: SHARED_WORKER_SPECS };
+  if (BASE_PATH && !BASE_PATH_ALL) return { testMatch: BASIC_SPECS };
+  return { testIgnore: SHARED_WORKER_SPECS };
+}
+
+/**
+ * Project name, carrying every active mode. Playwright prints it on each test
+ * and in the HTML report, and it is the only confirmation that the env vars
+ * reached this config — a run that says plain `chromium` when you asked for a
+ * prefix is exercising the unprefixed app and passing while proving nothing.
+ */
+const PROJECT_NAME = [
+  'chromium',
+  BASE_PATH ? (BASE_PATH_ALL ? 'base-path-all' : 'base-path') : '',
+  SHARED_WORKER_MODE ? 'shared-worker' : '',
+]
+  .filter(Boolean)
+  .join('-');
+
+const SPEC_SELECTION = specSelection();
+
 export default defineConfig({
   testDir: './spa',
   fullyParallel: false,
@@ -214,7 +298,13 @@ export default defineConfig({
   globalTeardown: require.resolve('./global-teardown'),
 
   use: {
-    baseURL: 'http://127.0.0.1:8088',
+    // NOTE: no trailing slash, deliberately. Playwright resolves `page.goto`
+    // with `new URL(path, baseURL)`, where a leading-slash path REPLACES the
+    // whole path — so `goto('/login')` would drop the prefix whatever we put
+    // here, and a prefixed run would silently exercise the unprefixed app. The
+    // prefix is applied in the `page` fixture instead (see `spa/helpers.ts`),
+    // which is what lets every existing spec run unchanged under `=all`.
+    baseURL: `http://127.0.0.1:8088${BASE_PATH}`,
     // `retain-on-failure`, NOT `on-first-retry`: `retries: 0` above means
     // there is never a first retry, so `on-first-retry` captured a trace
     // exactly never. Every flake we have chased in this suite — the dialog
@@ -245,18 +335,20 @@ export default defineConfig({
     {
       // Single project. Name reflects the mode so Playwright's output
       // (and HTML report) tells you which run you're looking at.
-      name: SHARED_WORKER_MODE ? 'chromium-shared-worker' : 'chromium',
+      name: PROJECT_NAME,
       use: { ...devices['Desktop Chrome'] },
-      // Scope: per-tab mode runs everything EXCEPT the message-bus
-      // specs; shared-worker mode runs ONLY those specs.
-      ...(SHARED_WORKER_MODE
-        ? { testMatch: SHARED_WORKER_SPECS }
-        : { testIgnore: SHARED_WORKER_SPECS }),
+      ...SPEC_SELECTION,
     },
   ],
 
   webServer: {
     command: serverCommand(),
+    // Deliberately the ROOT `/ready`, not the prefixed one: container probes
+    // are anchored to the origin (Dockerfile HEALTHCHECK, compose), so a
+    // prefixed run that cannot answer here is broken for every deployment that
+    // uses the image. Checking it as the readiness gate means a regression
+    // stops the suite from starting at all, which is a louder failure than an
+    // assertion buried in one spec.
     url: 'http://127.0.0.1:8088/ready',
     timeout: 600_000,
     reuseExistingServer: false,
@@ -267,6 +359,10 @@ export default defineConfig({
       ...commonEnv,
       OXICLOUD_SERVER_PORT: '8088',
       OXICLOUD_STORAGE_PATH: './tests/e2e/storage-spa',
+      // Empty when unset — `OXICLOUD_BASE_PATH=""` is the documented default
+      // (served at the root), so the prefixed and unprefixed runs differ by
+      // this one value rather than by a second server.
+      OXICLOUD_BASE_PATH: BASE_PATH,
       // Serve the instrumented SvelteKit build (there is no legacy
       // ./static frontend anymore — retired with the scenarios
       // suite).
