@@ -1277,3 +1277,99 @@ fn collab_binary_frame_schema() -> Value {
                         `0x00` byte, NOT zero bytes.",
     })
 }
+
+#[cfg(test)]
+mod committed_spec_tests {
+    use super::build_asyncapi;
+    use std::path::PathBuf;
+
+    fn committed() -> serde_json::Value {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("gen")
+            .join("asyncapi.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("{} is not valid JSON: {e}", path.display()))
+    }
+
+    /// The committed spec is what consumers generate clients from, and nothing
+    /// regenerates it on a normal build — `require_release_tag_or_exit` means
+    /// only a tagged build writes it. So a truncated or half-written file
+    /// survives in the tree indefinitely and surfaces in someone else's
+    /// codegen rather than here.
+    #[test]
+    fn the_committed_spec_is_well_formed() {
+        let doc = committed();
+        assert_eq!(doc["asyncapi"], "3.0.0", "AsyncAPI version pin");
+        assert!(
+            doc["info"]["version"]
+                .as_str()
+                .is_some_and(|v| !v.is_empty()),
+            "info.version must be a non-empty string (it carries OXICLOUD_TAG)"
+        );
+        for section in ["channels", "operations"] {
+            assert!(
+                doc[section].as_object().is_some_and(|s| !s.is_empty()),
+                "{section} must be present and non-empty"
+            );
+        }
+    }
+
+    /// Every operation names a channel that exists. A partial regeneration can
+    /// leave an operation pointing at a channel that was dropped: it still
+    /// parses as JSON and still looks plausible, and the tooling then fails on
+    /// a dangling `$ref` far from the cause.
+    #[test]
+    fn every_operation_references_a_declared_channel() {
+        let doc = committed();
+        let channels = doc["channels"].as_object().expect("channels object");
+        for (name, op) in doc["operations"].as_object().expect("operations object") {
+            let reference = op["channel"]["$ref"]
+                .as_str()
+                .unwrap_or_else(|| panic!("operation {name} has no channel $ref"));
+            let key = reference
+                .strip_prefix("#/channels/")
+                .unwrap_or_else(|| panic!("operation {name}: unexpected $ref {reference:?}"));
+            assert!(
+                channels.contains_key(key),
+                "operation {name} references missing channel {key:?}"
+            );
+        }
+    }
+
+    /// The generator and the committed file agree on SHAPE — this is the drift
+    /// gate `just check-openapi-gen` gives the REST spec and AsyncAPI has no
+    /// equivalent of. Catches a channel or operation added in code and never
+    /// regenerated.
+    ///
+    /// Keys only, deliberately. `info.version` is `OXICLOUD_TAG`, which differs
+    /// on every untagged build, so comparing whole documents would fail on each
+    /// development checkout and teach people to ignore the result.
+    #[test]
+    fn the_committed_spec_covers_what_the_generator_builds() {
+        let built = build_asyncapi();
+        let doc = committed();
+        for section in ["channels", "operations"] {
+            let mut want: Vec<&str> = built[section]
+                .as_object()
+                .expect("built section")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            let mut have: Vec<&str> = doc[section]
+                .as_object()
+                .expect("committed section")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            want.sort_unstable();
+            have.sort_unstable();
+            assert_eq!(
+                want, have,
+                "{section} drifted — regenerate the spec on a release build"
+            );
+        }
+    }
+}
