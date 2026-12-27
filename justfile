@@ -810,11 +810,21 @@ front-design:
 # Same chain runs in CI under the `test-api` job in
 # .github/workflows/ci.yml; keep the order in sync so a local pass means
 # CI passes.
-test-api:
+#
+# With a SELECTOR (`just test-api webdav_conditional_delete`) only the api
+# suite runs, and only the scenarios matching it. The scripts below take no
+# selector, so carrying one into them would run each in full and make a
+# selective invocation SLOWER than the plain one a reader expects it to be a
+# subset of. Stopping early is what makes the selector mean what it says.
+test-api *args:
     #!/usr/bin/env bash
     set -x
     set -euo pipefail
-    ./tests/api/run.sh
+    ./tests/api/run.sh {{args}}
+    # `if`, not `[[ … ]] && exit 0`: under `set -e` a false `&&` compound is
+    # itself a failing command, so the no-selector path would abort here
+    # instead of running the rest of the chain.
+    if [[ -n "{{args}}" ]]; then exit 0; fi
     ./tests/webdav/run.sh
     ./tests/webdav-drive-root/run.sh
     ./tests/oidc/run.sh
@@ -832,8 +842,11 @@ test-api:
     # to run this selector alongside anything else, for that reason.
     ./tests/api/run.sh public_share_base_path
 
-# backward compat
-api-test: test-api
+# backward compat. Takes the selector too — a plain `api-test: test-api`
+# dependency cannot forward arguments, so `just api-test <selector>` would
+# fail with "recipe takes no arguments" while `just test-api <selector>`
+# worked. The parenthesised form passes them on.
+api-test *args: (test-api args)
 
 test-bundle:
     ./tests/bundled-binary/run.sh
