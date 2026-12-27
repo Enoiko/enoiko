@@ -17,7 +17,7 @@
 import log from 'loglevel';
 
 import { WorkerCore } from './worker-core';
-import { WsBusTransport } from './ws-bus-transport';
+import { WsBusTransport, basePathFromScriptUrl, rtWsUrl } from './ws-bus-transport';
 import { parsePortMessage, type LogLevel } from './port-protocol';
 
 /** Stamped at build time by the Vite config. Lets a tab with a
@@ -26,11 +26,18 @@ import { parsePortMessage, type LogLevel } from './port-protocol';
 declare const __OXI_WORKER_VERSION__: string;
 const WORKER_VERSION = typeof __OXI_WORKER_VERSION__ === 'string' ? __OXI_WORKER_VERSION__ : 'dev';
 
-/** `wss://host/api/rt/ws` relative to the worker's origin — the
- *  SharedWorker security model enforces same-origin anyway. */
+/**
+ * `wss://host{base}/api/rt/ws` on the worker's own origin — the SharedWorker
+ * security model enforces same-origin anyway.
+ *
+ * The base path is recovered from this script's URL because a SharedWorker
+ * cannot import `$app/paths`. This used to be built inline WITHOUT the prefix,
+ * which left the bus unable to connect on any deployment under
+ * `OXICLOUD_BASE_PATH` — silently, since a dead socket degrades to the
+ * header-diff path.
+ */
 function wsUrl(): string {
-	const proto = self.location.protocol === 'https:' ? 'wss:' : 'ws:';
-	return `${proto}//${self.location.host}/api/rt/ws`;
+	return rtWsUrl(self.location, basePathFromScriptUrl(self.location.pathname));
 }
 
 /** Lazily-constructed on first `connect`. One per worker instance. */
