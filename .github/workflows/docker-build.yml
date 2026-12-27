@@ -45,6 +45,13 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# Workflow-level least-privilege for the GITHUB_TOKEN. This workflow is the
+# cheap-gate build-and-test — `build-push-action` runs with `push: false` and
+# never contacts a registry. Read access to the repo contents is all it needs.
+# CodeQL alert: `actions/missing-workflow-permissions`.
+permissions:
+  contents: read
+
 jobs:
   # Which paths make the IMAGE different. A documentation-only PR used to
   # build and boot a full container for two markdown files.
