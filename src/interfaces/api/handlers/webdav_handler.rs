@@ -19,6 +19,7 @@ use quick_xml::Writer;
 use std::pin::Pin;
 use uuid::Uuid;
 
+use super::dav_preconditions::DavPreconditions;
 use crate::application::adapters::webdav_adapter::{
     LockInfo, PropFindRequest, PropPatchOp, QualifiedName, WebDavAdapter, is_protected_property,
 };
@@ -1906,11 +1907,12 @@ async fn handle_put(
         .get("If")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    let if_none_match = req
-        .headers()
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string());
+    // Cloned because the body is consumed below and
+    // `DavPreconditions` reads the raw values: it has to tell an
+    // unreadable header from an absent one, which `to_str().ok()` cannot.
+    let put_headers = req.headers().clone();
+    // Still needed on its own for the CAS snapshot further down, where only
+    // a SPECIFIC validator (not `*`) pins an expected content hash.
     let if_match = req
         .headers()
         .get(header::IF_MATCH)
@@ -2019,18 +2021,7 @@ async fn handle_put(
     // Shared with `handle_patch` (both surfaces) — handles comma-separated
     // multi-value lists and the weak/strong distinction the previous
     // hand-rolled single-tag comparison here didn't.
-    if let Some(ref value) = if_none_match
-        && if_none_match_precondition_fails(value, current_etag.as_deref())
-    {
-        return Err(AppError::precondition_failed(
-            "If-None-Match — resource already exists with that ETag",
-        ));
-    }
-    if let Some(ref value) = if_match
-        && if_match_precondition_fails(value, current_etag.as_deref())
-    {
-        return Err(AppError::precondition_failed("If-Match — ETag mismatch"));
-    }
+    DavPreconditions::from_headers(&put_headers).check(current_etag.as_deref())?;
 
     // Preserve the pre-ingest content snapshot for a specific If-Match
     // validator. The repository checks it in the same transaction as the
@@ -2194,10 +2185,34 @@ pub(crate) fn if_none_match_precondition_fails(header: &str, current_etag: Optio
     })
 }
 
-/// RFC 7232 §3.1 — `If-Match` fails when:
-///   - the resource doesn't currently exist (no strong validator to match), OR
-///   - the header isn't `*` and no listed ETag strong-matches the current one
-///     (weak validators in the request never satisfy a strong-match).
+/// The AuthZ resource a DAV resource id names, for the conditional-DELETE
+/// gate on both file surfaces.
+///
+/// Not every resolved id is a UUID. An external-mount child is
+/// `ext:<mount_id>:<base64url(node_id)>` — the provider owns the node, so
+/// there is no row to grant on — and it is gated on its MOUNT ROOT, the same
+/// resource `FileManagementService::require_mount_perm` gates the delete
+/// itself on.
+///
+/// `None` means the id is neither, which a caller answers as 404.
+///
+/// Shared rather than written per surface: the first cut of the conditional
+/// DELETE (#989) read a failed UUID parse as "not found" in two copies of
+/// this logic, which would have answered 404 to every conditional DELETE
+/// inside a mount while the unconditional one kept working — a worse bug than
+/// the lost update the check exists to prevent.
+pub(crate) fn dav_authz_target(id: &str, is_folder: bool) -> Option<Resource> {
+    if let Ok(uuid) = Uuid::parse_str(id) {
+        return Some(if is_folder {
+            Resource::Folder(uuid)
+        } else {
+            Resource::File(uuid)
+        });
+    }
+    crate::domain::services::external_mount_id::parse_child_id(id)
+        .map(|child| Resource::Folder(child.mount_id))
+}
+
 pub(crate) fn if_match_precondition_fails(header: &str, current_etag: Option<&str>) -> bool {
     let v = header.trim();
     let Some(current) = current_etag else {
@@ -2370,16 +2385,9 @@ async fn handle_patch(
         .get("If")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    let if_none_match = req
-        .headers()
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string());
-    let if_match = req
-        .headers()
-        .get(header::IF_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string());
+    // Cloned for `DavPreconditions`, which needs the raw values to
+    // tell an unreadable header from an absent one.
+    let patch_headers = req.headers().clone();
     let content_length = req
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -2436,19 +2444,7 @@ async fn handle_patch(
     }
 
     // ── RFC 7232 conditional preconditions ────────────────────────────
-    let current_etag = Some(file.etag.as_str());
-    if let Some(ref value) = if_none_match
-        && if_none_match_precondition_fails(value, current_etag)
-    {
-        return Err(AppError::precondition_failed(
-            "If-None-Match — resource already exists with that ETag",
-        ));
-    }
-    if let Some(ref value) = if_match
-        && if_match_precondition_fails(value, current_etag)
-    {
-        return Err(AppError::precondition_failed("If-Match — ETag mismatch"));
-    }
+    DavPreconditions::from_headers(&patch_headers).check(Some(file.etag.as_str()))?;
 
     // ── Range parsing + validation ─────────────────────────────────────
     let (start, end) = parse_update_range(&update_range_header, file.size)?;
@@ -2820,20 +2816,77 @@ async fn handle_delete(
     // caller. Also preserves `QuotaExceeded → 507`,
     // `AlreadyExists → 409`, `InvalidInput → 400` shapes surfacing
     // through the standard error mapping.
-    match find_resource(&state, &path, drive_id).await? {
-        Some(ResolvedResource::Folder(folder)) => {
+    let resolved = find_resource(&state, &path, drive_id).await?;
+
+    // ── RFC 7232 conditional preconditions ────────────────────────────
+    //
+    // Reported and fixed upstream by @swissiety in
+    // AtalayaLabs/OxiCloud#989; reimplemented here because that patch is
+    // stacked on two PRs this repository already carries (#963 → Enoiko#123,
+    // #940 → Enoiko#121), so picking it would re-land shipped code. See
+    // `docs/plan/upstream-pick-ledger.md`.
+    //
+    // DELETE ignored both headers, so a client holding a stale ETag — it saw
+    // v1 while someone else stored v2 — deleted v2 anyway. A lost update, and
+    // silent: the client's own precondition appeared to be honoured.
+    //
+    // RFC 7232 §5: a precondition only applies if the request would otherwise
+    // succeed. A missing resource is therefore 404 and not 412, which is also
+    // what the CalDAV/CardDAV surfaces answer (`dav_preconditions.rs`), so the
+    // two agree. Resolving first and checking after is what makes that
+    // possible.
+    //
+    // `DavPreconditions` is the engine every DAV surface uses — CalDAV and
+    // CardDAV object writes included — so a list split over several header
+    // lines is read whole (RFC 9110 §5.3) and a value that is not readable
+    // fails the match rather than counting as "no header". Those are parts 2
+    // and 3 of #989, and they arrive by sharing the engine rather than by
+    // being reimplemented here.
+    let Some(resource) = resolved else {
+        return Err(AppError::not_found(format!("Resource not found: {}", path)));
+    };
+    let preconditions = DavPreconditions::from_headers(req.headers());
+    if !preconditions.is_empty() {
+        // AuthZ BEFORE the precondition verdict, or 412 becomes an existence
+        // oracle: a caller who may not delete would learn that the resource
+        // exists and that its ETag is not the one they hold. A conditional
+        // DELETE must answer exactly what an unconditional one answers —
+        // 404 without access, 403 as a viewer — and only then 412.
+        // `authz.require` returns the graduated denial (403 with Read, else
+        // 404), so routing through it keeps the anti-enumeration shape.
+        //
+        // Guarded by `is_empty` so an unconditional DELETE pays no extra
+        // round trip: the common case is unchanged.
+        let (id, is_folder) = match &resource {
+            ResolvedResource::Folder(folder) => (folder.id.as_str(), true),
+            ResolvedResource::File(file) => (file.id.as_str(), false),
+        };
+        let target = dav_authz_target(id, is_folder)
+            .ok_or_else(|| AppError::not_found(format!("Resource not found: {}", path)))?;
+        state
+            .authorization
+            .require(Subject::User(user.id), Permission::Delete, target)
+            .await?;
+        let current_etag = match &resource {
+            ResolvedResource::Folder(folder) => folder.etag.as_str(),
+            ResolvedResource::File(file) => file.etag.as_str(),
+        };
+        preconditions.check(Some(current_etag))?;
+    }
+
+    match resource {
+        ResolvedResource::Folder(folder) => {
             folder_service
                 .delete_folder_with_perms(&folder.id, user.id)
                 .await
                 .map_err(AppError::from)?;
         }
-        Some(ResolvedResource::File(file)) => {
+        ResolvedResource::File(file) => {
             file_management_service
                 .delete_file_with_perms(&file.id, user.id)
                 .await
                 .map_err(AppError::from)?;
         }
-        None => return Err(AppError::not_found(format!("Resource not found: {}", path))),
     }
 
     // Dead-property rows attached to the deleted file/folder are reaped
@@ -4036,6 +4089,68 @@ mod tests {
             r#"W/"aaa", "bbb""#,
             Some("aaa")
         ));
+    }
+
+    // ── #989: the conditional-DELETE gate resolves a mount child ────
+    //
+    // The conditional DELETE needs an AuthZ target before it may compare
+    // ETags (412 decided first is an existence oracle). The first cut
+    // resolved that target with a bare `Uuid::parse_str(...)` and read a
+    // parse failure as "not found" — but an external-mount child's id is
+    // `ext:<mount_id>:<base64url(node_id)>`, never a UUID, because the
+    // provider owns the node and there is no row to grant on. So every
+    // CONDITIONAL delete inside a mount would have answered 404 while the
+    // unconditional one kept working: a fix that breaks a working path is
+    // worse than the lost update it prevents.
+    //
+    // The id→resource mapping is what decides this, so it is pinned here
+    // rather than through a handler: the gate is one function
+    // (`dav_authz_target`) shared by both file surfaces, and the bug was
+    // two copies of it disagreeing with `require_mount_perm` about what a
+    // mount child's id means.
+
+    #[test]
+    fn dav_authz_target_gates_a_mount_child_on_its_mount_root() {
+        let mount = Uuid::new_v4();
+        let child =
+            crate::domain::services::external_mount_id::encode_child_id(mount, "reports/q3.xlsx");
+
+        // Both kinds resolve to the MOUNT ROOT, which is the resource
+        // `FileManagementService::require_mount_perm` grants on — not to a
+        // File/Folder of the child's own, which does not exist.
+        assert_eq!(
+            dav_authz_target(&child, false),
+            Some(Resource::Folder(mount)),
+            "a mount child file must gate on its mount root, not 404"
+        );
+        assert_eq!(
+            dav_authz_target(&child, true),
+            Some(Resource::Folder(mount)),
+            "and a mount child folder likewise"
+        );
+    }
+
+    #[test]
+    fn dav_authz_target_maps_native_ids_by_kind() {
+        let id = Uuid::new_v4();
+        assert_eq!(
+            dav_authz_target(&id.to_string(), true),
+            Some(Resource::Folder(id))
+        );
+        assert_eq!(
+            dav_authz_target(&id.to_string(), false),
+            Some(Resource::File(id))
+        );
+    }
+
+    #[test]
+    fn dav_authz_target_refuses_an_id_that_is_neither() {
+        // Only a genuinely unparseable id yields `None`, which the callers
+        // answer as 404. An `ext:` id that does not decode is one of these —
+        // the point is that the mount SCHEME alone is not enough.
+        assert_eq!(dav_authz_target("not-an-id", false), None);
+        assert_eq!(dav_authz_target("ext:not-a-uuid:dG9rZW4", false), None);
+        assert_eq!(dav_authz_target("", true), None);
     }
 
     // ── #915: Drive-scoped WebDAV lock enforcement ──────────────────

@@ -590,6 +590,26 @@ When picking, run `scripts/upstream_provenance.py --fix`: it normalises the
 `AtalayaLabs/oxicloud#123`, which otherwise resolve to the wrong repo's issues.
 Keep the upstream contributor as AUTHOR; we are the committer.
 
+**Triage the COMMIT SERIES, not the PR description** — `gh api
+repos/AtalayaLabs/OxiCloud/pulls/<n>/commits`. A description is written when
+the PR opens and summarises the author's first pass; review then adds commits,
+and those are the ones a reader of the description never sees. #989 is the
+worked case: its description names four problems, its eleven commits carry
+seven, and triaging from the description alone both **missed a regression we
+then shipped into review** (`12a9c1f5`, a conditional DELETE 404ing inside an
+external mount, because an `ext:<mount_id>:<token>` id is not a UUID) and
+**left two open defects uncatalogued** (`b7128c11`/`91f09982` → #215,
+`d9d0e0c8` → #218). The commit titles are the inventory; the ledger row should
+map each one to where it landed here, so the next reader can tell "declined"
+from "never looked at".
+
+This is also how you learn that a reimplementation needs the upstream
+**design** and not just the diagnosis. #989's DELETE check routes through
+`DavPreconditions`, the engine CalDAV and CardDAV already used, instead of
+adding a check beside the file surfaces' own — which is what made two of its
+findings arrive for free and removed five hand-written copies. That choice is
+visible in the diff and nowhere in the prose.
+
 # Findings go in the repo
 
 **If a finding is about the project, write it where the project keeps it: a
