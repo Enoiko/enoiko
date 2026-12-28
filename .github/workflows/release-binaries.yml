@@ -155,11 +155,11 @@ jobs:
         if: contains(matrix.triple, '-linux-musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
         with:
           targets: ${{ matrix.triple }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
         with:
           # Restore on every branch, SAVE only on `main`.
           #
@@ -302,7 +302,7 @@ jobs:
       # Benign either way; see docs/plan/bundled-binary.md § 5
       # "Parallel-fire behaviour on tag push".
       - name: Attach to Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2
         with:
           files: |
             dist/*.tar.gz
