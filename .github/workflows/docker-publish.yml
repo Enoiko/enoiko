@@ -100,6 +100,14 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.inputs.version || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
+# Workflow-level least-privilege for the GITHUB_TOKEN. Every job here reads the
+# repo contents; only the final `publish` job writes to a registry, and it
+# overrides this default at the job level with its own `packages: write`.
+# Docker Hub credentials are workflow-scoped secrets, not permissions on the
+# GITHUB_TOKEN. CodeQL alert: `actions/missing-workflow-permissions`.
+permissions:
+  contents: read
+
 jobs:
   # Run tests before publishing.
   #
