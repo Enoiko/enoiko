@@ -92,7 +92,29 @@ jobs:
     if: needs.changes.outputs.image == 'true'
     name: Build and Test Docker Image
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # 90, not 45: a COLD build legitimately takes ~45 min (a warm one ~27), so
+    # the old limit sat AT the worst legitimate case rather than above it, and
+    # runner variance alone tipped a valid build into a false failure. A
+    # timeout is here to catch a hang, not to enforce a performance budget.
+    #
+    # The worked example is run 52192319028 (PR #221, killed at 45.4 min):
+    # 533 crates compiled with 7 layers still CACHED — so the cache was
+    # working and it was the `cacher` layer that was cold, invalidated by
+    # `d5ce4c25 build(deps): kamadak-exif 0.6.2`. A sibling run started in the
+    # same MINUTE did the same work in 40 min and passed. Two builds, one
+    # threshold between them, neither outcome worth acting on.
+    #
+    # That pair is worth keeping in the comment: the first guess on seeing a
+    # 45-minute kill is that caching broke, and the CACHED count is what rules
+    # it out.
+    #
+    # The cache sourcing below makes cold builds rare but cannot remove them —
+    # any dependency change invalidates `cacher` for every open PR until a push
+    # to main reseeds `publish-amd64`. The limit is what absorbs the remainder.
+    #
+    # Still well under `docker-publish.yml`'s 180, which covers a multi-arch
+    # build: a genuine hang here is caught in 90 minutes, not three hours.
+    timeout-minutes: 90
 
     steps:
       - name: Checkout code
@@ -164,8 +186,11 @@ jobs:
           # from a PR branch is invisible to other PRs — so every PR's first
           # build missed completely. Run 51037357064 on PR #93 is the worked
           # example: 0 CACHED layers, 496 crates compiled, 45 min, killed by
-          # `timeout-minutes: 45` (a breach reports as `cancelled`, not
-          # `failure`, which is why it looked like someone cancelled it).
+          # the then-45-minute `timeout-minutes` (a breach reports as
+          # `cancelled`, not `failure`, which is why it looked like someone
+          # cancelled it). The limit is 90 now — see the comment on it. This
+          # cache fix reduces cold builds but cannot remove them, so the limit
+          # is what has to absorb the rest.
           #
           # Re-adding `push: [main]` would fix the seeding and reintroduce the
           # third Rust compile per merge that the `on:` comment above removed
