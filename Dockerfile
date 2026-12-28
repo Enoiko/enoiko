@@ -195,9 +195,24 @@ LABEL org.opencontainers.image.title="Enoiko" \
 # su-exec is needed by the entrypoint to drop privileges after fixing volume permissions.
 # ffmpeg powers server-side video thumbnail extraction (one frame → WebP pipeline);
 # without it videos simply have no thumbnail (OXICLOUD_ENABLE_VIDEO_THUMBNAILS).
-# No libpq: the pure-Rust sqlx postgres driver never links it.
+# No libpq: the pure-Rust sqlx postgres driver never links it. That remains
+# true — but it is about the SERVER's own queries, and it is not the whole
+# story, which is how #224 happened: backup and restore do not go through
+# sqlx. They spawn `pg_dump`, `pg_restore` and `psql` (`pg_tool.rs`), and
+# those binaries ship in postgresql-client, not in libpq. The image never had
+# them, so `enoiko backup create` failed with "pg_dump could not be started
+# (No such file or directory)" for every containerised install, while working
+# in dev where the host has them on PATH. Reported by @t4nki on 0.12.1.
+#
+# Pinned to the NEWEST client in this Alpine release rather than the
+# unversioned `postgresql-client` meta-package, because pg_dump refuses a
+# server newer than itself while dumping older ones happily: client 18 covers
+# the whole PostgreSQL 13+ range this project supports, whereas the
+# meta-package follows Alpine's default and would silently refuse a PG 18
+# server. A PostgreSQL 19 server will need this bumped — that is the tradeoff,
+# and a failure then says so plainly rather than corrupting anything.
 RUN apk --no-cache upgrade && \
-    apk add --no-cache libgcc ca-certificates tzdata su-exec ffmpeg && \
+    apk add --no-cache libgcc ca-certificates tzdata su-exec ffmpeg postgresql18-client && \
     addgroup -g 1001 -S enoiko && \
     adduser -u 1001 -S enoiko -G enoiko
 
