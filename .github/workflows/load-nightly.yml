@@ -23,6 +23,16 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# Workflow-level least-privilege for the GITHUB_TOKEN. The single `load` job
+# builds Enoiko, runs the k6 suite, uploads raw summaries, and — on
+# regression only — opens a tracking issue via
+# `peter-evans/create-issue-from-file`. That step needs `issues: write`, so
+# the permission lives at workflow scope rather than per-job (one job).
+# CodeQL alert: `actions/missing-workflow-permissions`.
+permissions:
+  contents: read
+  issues: write
+
 jobs:
   load:
     name: k6 load suite + baseline diff
