@@ -71,6 +71,30 @@ docker run --rm --entrypoint sh "$IMAGE" -c 'test -f /app/static/index.html' \
     || fail "/app/static/index.html is missing — the SPA was not copied in"
 ok "static assets present"
 
+# The tools backup and restore SPAWN, which no amount of Rust testing reaches.
+# `pg_dump`, `pg_restore` and `psql` are invoked through `pg_tool.rs`, not
+# through sqlx, so the pure-Rust driver's independence from libpq says nothing
+# about them. The image shipped without the client package and `enoiko backup
+# create` failed on every containerised install with "pg_dump could not be
+# started (No such file or directory)" — #224, reported by a user on 0.12.1
+# after it had been broken since June.
+#
+# CI could not have caught it anywhere else: `backup-test` runs the whole
+# backup-and-restore chain on a RUNNER, where these binaries are already on
+# PATH, so it passed throughout. Only an assertion against the image itself
+# distinguishes "the code works" from "the code can run where we ship it".
+printf '\n=== postgres client tools (backup/restore spawn these) ===\n'
+for tool in pg_dump pg_restore psql; do
+    if ! version="$(docker run --rm --entrypoint "$tool" "$IMAGE" --version 2>&1)"; then
+        printf '%s\n' "$version" >&2
+        fail "$tool is not in the image. Backup and restore spawn it, so they
+   fail at runtime for every container while every Rust test still passes.
+   Fix: keep postgresql<N>-client in the runtime stage's apk add."
+    fi
+    printf '%s\n' "$version"
+done
+ok "pg_dump, pg_restore and psql are present"
+
 # ── 4. version: build-arg → build.rs → binary, and → OCI label ─────────────
 # Two-sided: the string compiled into the binary and the label the Dockerfile
 # stamps must BOTH match the version the runner computed. If they agree, the

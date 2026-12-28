@@ -11,6 +11,30 @@ you will need them:
 A backup nobody has tested is a hypothesis. Steps 2 and 3 exist so you are not
 testing yours for the first time during an incident.
 
+## What has to be installed
+
+The server shells out to PostgreSQL's own tools: **`pg_dump`** to take a
+backup, **`pg_restore`** and **`psql`** to put one back. They have to be on
+`PATH` wherever the server runs — which is not necessarily where PostgreSQL
+runs, and usually is not, since the database normally lives in its own
+container or on its own host.
+
+The official image ships them, so there is nothing to do there. If you run the
+binary yourself, install your distribution's PostgreSQL **client** package
+(`postgresql-client` on Debian and Ubuntu, `postgresql18-client` on Alpine).
+The server package is not needed, and neither is a local database.
+
+`pg_dump` refuses to dump a server **newer** than itself, while older ones are
+fine. So if you upgrade PostgreSQL, upgrade the client tools to at least match
+it — the error says so clearly rather than producing a partial bundle.
+
+Without them you get this, at the first step and not later:
+
+```
+backup failed: Internal Error: pg_dump could not be started
+(No such file or directory (os error 2)) — is it on PATH?
+```
+
 ## What a backup contains
 
 One directory, called a **bundle**:
