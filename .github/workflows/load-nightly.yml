@@ -53,9 +53,9 @@ jobs:
           # (target/, tests/load/results/) persist, which is what we want.
           clean: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
         with:
           # Restore on every branch, SAVE only on `main`.
           #
@@ -89,7 +89,7 @@ jobs:
           node-version: '20'
 
       - name: Install k6
-        uses: grafana/setup-k6-action@v1
+        uses: grafana/setup-k6-action@c47136d33d365efbeb9ae7266908b5dcf98cdece  # v1
 
       - name: Build Enoiko + load-seed (release)
         # Single cargo invocation: load_seed_bin is an empty marker feature
@@ -135,7 +135,7 @@ jobs:
         # as failed regardless. Forks that want issue notifications can enable
         # issues on their repo and remove this condition.
         if: steps.load.outcome == 'failure' && github.repository == 'Enoiko/enoiko'
-        uses: peter-evans/create-issue-from-file@v6
+        uses: peter-evans/create-issue-from-file@317443de07254248210a7c9e4ecd6633ed4822fa  # v6
         with:
           # `github.sha` resolves to the workflow's ref, not the tested ref,
           # so when dispatched against a non-default branch we surface the
