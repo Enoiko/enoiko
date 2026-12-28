@@ -37,6 +37,12 @@ env:
   # portable across the pool without touching local dev.
   RUSTFLAGS: "-C target-cpu=x86-64-v3"
 
+# Workflow-level least-privilege for the GITHUB_TOKEN. Pure build-and-run:
+# checkout, cargo build, k6 harness. No GitHub-API surface, no artifact upload
+# that needs more than default. CodeQL alert: `actions/missing-workflow-permissions`.
+permissions:
+  contents: read
+
 jobs:
   smoke:
     name: k6 smoke (load harness)
