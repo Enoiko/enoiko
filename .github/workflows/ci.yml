@@ -106,7 +106,7 @@ jobs:
       nextcloudcmd: ${{ steps.filter.outputs.nextcloudcmd }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dorny/paths-filter@v4
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d  # v4
         id: filter
         with:
           filters: |
@@ -250,11 +250,11 @@ jobs:
       # alone; `just gen-asyncapi-schema` uses `--features dev`, the local
       # set. Same spec either way — `dev` only adds plugins and the test
       # helper bins.
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
       # Saves from PRs too, unlike the backend jobs (see rust-clippy):
       # this job only runs when its path filter matches, which is rare
       # on main, so a main-only cache would almost never exist.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
         with:
           # Restore on every branch, SAVE only on `main`.
           #
@@ -351,11 +351,11 @@ jobs:
           fetch-tags: true
       # Rust toolchain for `cargo run --bin generate-openapi` (writes
       # resources/gen/openapi.json).
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
       # Saves from PRs too, unlike the backend jobs (see rust-clippy):
       # this job only runs when its path filter matches, which is rare
       # on main, so a main-only cache would almost never exist.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
         with:
           # Restore on every branch, SAVE only on `main`.
           #
@@ -643,7 +643,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
         with:
           components: rustfmt
       - run: cargo fmt --all --check
@@ -661,7 +661,7 @@ jobs:
       # --all-features` builds examples + benches across the full
       # feature matrix and runs into the same disk ceiling. See the
       # rationale on the `tests` job's free-disk-space step.
-      - uses: jlumbroso/free-disk-space@main
+      - uses: jlumbroso/free-disk-space@cf1e78c50ca91e757bab3edc229027eebfc07871  # main
         with:
           tool-cache: false
           android: true
@@ -670,10 +670,10 @@ jobs:
           large-packages: false
 
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
         with:
           # Save only from main. PRs can read main's caches but not each
           # other's, so a cache saved from a PR helps only that PR's own
@@ -719,10 +719,10 @@ jobs:
         working-directory: wasm/enoiko-hash
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
         with:
           # Restore on every branch, SAVE only on `main`.
           #
@@ -760,8 +760,8 @@ jobs:
         working-directory: wasm/enoiko-hash
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
         with:
           # Restore on every branch, SAVE only on `main`.
           #
@@ -815,13 +815,13 @@ jobs:
       #
       # So the pin belongs to the crate, not to the job. Do not reintroduce a
       # version here to "match" the fixtures: that is exactly the bug above.
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
         with:
           targets: wasm32-unknown-unknown
       # Saves from PRs too, unlike the backend jobs (see rust-clippy):
       # this job only runs when its path filter matches, which is rare
       # on main, so a main-only cache would almost never exist.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
         with:
           # Restore on every branch, SAVE only on `main`.
           #
@@ -893,7 +893,7 @@ jobs:
       # keep the headroom.
       # `tool-cache: false` is load-bearing — wiping it breaks
       # `setup-rust`/`setup-node`/etc.
-      - uses: jlumbroso/free-disk-space@main
+      - uses: jlumbroso/free-disk-space@cf1e78c50ca91e757bab3edc229027eebfc07871  # main
         with:
           tool-cache: false
           android: true
@@ -902,8 +902,8 @@ jobs:
           large-packages: false
 
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
         with:
           # Save from main only — see rust-clippy's cache step.
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -1159,7 +1159,7 @@ jobs:
           failure() && github.repository == 'Enoiko/enoiko' &&
           (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
           steps.existing.outputs.number == ''
-        uses: peter-evans/create-issue-from-file@v6
+        uses: peter-evans/create-issue-from-file@317443de07254248210a7c9e4ecd6633ed4822fa  # v6
         with:
           title: "Security audit: finding on main"
           content-filepath: audit-issue.md
@@ -1231,7 +1231,7 @@ jobs:
       # large intermediate objects + plugins drags Wasmtime in.
       # Preemptive cleanup keeps it well inside the runner disk
       # budget; same rationale as the tests/clippy jobs above.
-      - uses: jlumbroso/free-disk-space@main
+      - uses: jlumbroso/free-disk-space@cf1e78c50ca91e757bab3edc229027eebfc07871  # main
         with:
           tool-cache: false
           android: true
@@ -1240,8 +1240,8 @@ jobs:
           large-packages: false
 
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
         with:
           # Namespace the cache by the pinned runner version.
           # Swatinem/rust-cache's default key uses `${{ runner.os }}` =
@@ -1420,7 +1420,7 @@ jobs:
       # Same disk-hygiene pattern as the `build` job — cargo release
       # link + full node_modules install would otherwise squeeze the
       # runner disk budget under peak concurrency.
-      - uses: jlumbroso/free-disk-space@main
+      - uses: jlumbroso/free-disk-space@cf1e78c50ca91e757bab3edc229027eebfc07871  # main
         with:
           tool-cache: false
           android: true
@@ -1429,8 +1429,8 @@ jobs:
           large-packages: false
 
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
         with:
           # Restore on every branch, SAVE only on `main`.
           #
