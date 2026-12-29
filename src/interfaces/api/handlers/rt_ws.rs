@@ -397,6 +397,19 @@ struct Sub {
     reader: JoinHandle<()>,
 }
 
+/// A read-only credential cannot store a copy, whatever its user may do.
+fn may_write_with(scopes: crate::application::ports::scope_ports::ScopeSet) -> bool {
+    use crate::application::{ports::scope_ports::ScopeReq, services::collab_wire::kind};
+    match Topic::collab_frame_scope(kind::UPDATE) {
+        ScopeReq::Areas(required) => scopes.satisfies(required),
+        _ => true,
+    }
+}
+
+fn is_subscribed(subs: &HashMap<String, Sub>, topic: &str) -> bool {
+    subs.get(topic).is_some_and(|sub| !sub.reader.is_finished())
+}
+
 impl Drop for Sub {
     fn drop(&mut self) {
         // Belt-and-braces: if `remove()` bypasses `.abort()` for some
@@ -625,7 +638,11 @@ async fn handle_session(
     // effect is the `rt.revoked` per evicted sub.
     install_subscription(
         Topic::UserAuthz(caller_id),
-        caller_id,
+        SessionCaller {
+            id: caller_id,
+            kind,
+            scopes,
+        },
         &mut subs,
         &out_tx,
         &state,
@@ -640,7 +657,11 @@ async fn handle_session(
     // on the next `GET /api/notifications`.
     install_subscription(
         Topic::UserNotifications(caller_id),
-        caller_id,
+        SessionCaller {
+            id: caller_id,
+            kind,
+            scopes,
+        },
         &mut subs,
         &out_tx,
         &state,
@@ -879,6 +900,26 @@ async fn handle_session(
                             continue;
                         }
 
+                        // An editor that mounted twice has lost its
+                        // subscription and edits without one: no edits from
+                        // others, and the idle sweep takes the document for
+                        // closed. A sync therefore subscribes, by the normal
+                        // path, and ends like any other subscription.
+                        if reply_kind == kind::SYNC {
+                            let topic = Topic::Collab(reply_file_id).to_wire_key();
+                            if !is_subscribed(&subs, &topic) {
+                                let _ = handle_subscribe(
+                                    Value::Null,
+                                    serde_json::json!({ "topic": topic }),
+                                    SessionCaller { id: caller_id, kind, scopes },
+                                    &state,
+                                    &mut subs,
+                                    &out_tx,
+                                )
+                                .await;
+                            }
+                        }
+
                         match collab.handle_binary_frame(caller_id, frame).await {
                             Ok(None) => {
                                 // UPDATE + AWARENESS have no per-socket
@@ -897,6 +938,22 @@ async fn handle_session(
                                     &reply_payload,
                                 );
                                 if socket.send(Message::Binary(out.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(crate::application::services::collab_session_service::CollabError::OtherDocument) => {
+                                let topic = Topic::Collab(reply_file_id).to_wire_key();
+                                subs.remove(&topic);
+                                // It may hold text typed while it was away.
+                                let reason = if may_write_with(scopes)
+                                    && collab.may_keep_unsaved_text(caller_id, reply_file_id).await
+                                {
+                                    crate::application::services::collab_session_service::CONFLICT_REASON
+                                } else {
+                                    "external_write"
+                                };
+                                let frame = revoked_notification(&topic, reason);
+                                if socket.send(Message::Text(frame.into())).await.is_err() {
                                     break;
                                 }
                             }
@@ -1327,10 +1384,7 @@ async fn handle_subscribe(
     // no side effects. Client reconnect logic can replay its topic set
     // without dedup. A finished reader (evicted or refused) is not active:
     // acking it would promise a stream that never delivers.
-    if subs
-        .get(&topic_str)
-        .is_some_and(|sub| !sub.reader.is_finished())
-    {
+    if is_subscribed(subs, &topic_str) {
         return success_response(id, serde_json::json!({ "subscribed": topic_str }));
     }
 
@@ -1508,7 +1562,7 @@ async fn handle_subscribe(
     // AuthZ passed — install the subscription and spawn a reader task
     // that forwards bus events to the outbound channel as `rt.event`
     // notifications.
-    install_subscription(topic, caller.id, subs, out_tx, state);
+    install_subscription(topic, caller, subs, out_tx, state);
 
     // Collab subscribes carry an extra `capabilities` object so the FE
     // can render read-only affordances without a second round trip.
@@ -1569,7 +1623,7 @@ fn install_subscription(
     // standing in for "skip authz", which is the pattern `AdmittedCaller`
     // replaced on the session path. A sentinel cannot be audited, cannot
     // be denied, and reads as a real user id to anything downstream.
-    caller_id: Uuid,
+    caller: SessionCaller,
     subs: &mut HashMap<String, Sub>,
     out_tx: &mpsc::Sender<SessionOut>,
     state: &Arc<AppState>,
@@ -1587,7 +1641,7 @@ fn install_subscription(
     // decision, not a runtime one; the operator sees it in the
     // `collab.service_enabled` audit line (or its absence).
     if let Topic::Collab(file_id) = topic {
-        let reader = spawn_collab_forwarder(file_id, caller_id, out_tx.clone(), state);
+        let reader = spawn_collab_forwarder(file_id, caller, out_tx.clone(), state);
         subs.insert(topic_wire, Sub { reader });
         return;
     }
@@ -1648,12 +1702,14 @@ fn install_subscription(
 /// subscribe ack'd but delivered nothing.
 fn spawn_collab_forwarder(
     file_id: Uuid,
-    caller_id: Uuid,
+    caller: SessionCaller,
     out_tx: mpsc::Sender<SessionOut>,
     state: &Arc<AppState>,
 ) -> JoinHandle<()> {
+    let caller_id = caller.id;
+    let writes = may_write_with(caller.scopes);
     use crate::application::services::collab_session_service::{
-        CollabError, INTERNAL_KIND_EVICTED,
+        CONFLICT_REASON, CollabError, INTERNAL_KIND_EVICTED,
     };
     let collab = state.collab_session_service.clone();
     tokio::spawn(async move {
@@ -1677,44 +1733,51 @@ fn spawn_collab_forwarder(
         // The REAL subscriber, not a sentinel. `handle_subscribe` has
         // already checked Read on this resource, so the gate inside
         // `attach_file` passes — the point is that it is now asked.
-        let session = match collab.attach_file(caller_id, file_id).await {
-            Ok(s) => s,
-            Err(CollabError::DocTooLarge { limit_bytes, .. }) => {
-                tracing::info!(
-                    target: "audit",
-                    event = "collab.doc_too_large",
-                    reason = "doc_too_large",
-                    caller_id = %caller_id,
-                    file_id = %file_id,
-                    limit_bytes = limit_bytes,
-                    "👮🏻‍♂️ collab attach refused: file is over the doc size cap",
-                );
-                let topic_wire = Topic::Collab(file_id).to_wire_key();
-                let frame = revoked_notification(&topic_wire, "doc_too_large");
-                let _ = out_tx.send(SessionOut::Frame(frame)).await;
-                return;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    target: "oxicloud::collab",
-                    file_id = %file_id,
-                    error = %e,
-                    "collab forwarder: attach_file failed",
-                );
-                return;
-            }
-        };
-        let mut rx = match session.subscribe_updates().await {
-            Ok(rx) => rx,
-            Err(e) => {
-                tracing::warn!(
+        let mut attached = None;
+        // Twice: the idle sweep may end the session between the two steps.
+        for _ in 0..2 {
+            let session = match collab.attach_file(caller_id, file_id).await {
+                Ok(s) => s,
+                Err(CollabError::DocTooLarge { limit_bytes, .. }) => {
+                    tracing::info!(
+                        target: "audit",
+                        event = "collab.doc_too_large",
+                        reason = "doc_too_large",
+                        caller_id = %caller_id,
+                        file_id = %file_id,
+                        limit_bytes = limit_bytes,
+                        "👮🏻‍♂️ collab attach refused: file is over the doc size cap",
+                    );
+                    let topic_wire = Topic::Collab(file_id).to_wire_key();
+                    let frame = revoked_notification(&topic_wire, "doc_too_large");
+                    let _ = out_tx.send(SessionOut::Frame(frame)).await;
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        target: "oxicloud::collab",
+                        file_id = %file_id,
+                        error = %e,
+                        "collab forwarder: attach_file failed",
+                    );
+                    return;
+                }
+            };
+            match session.subscribe_updates().await {
+                Ok(rx) => {
+                    attached = Some((session, rx));
+                    break;
+                }
+                Err(e) => tracing::warn!(
                     target: "oxicloud::collab",
                     file_id = %file_id,
                     error = %e,
                     "collab forwarder: subscribe_updates failed",
-                );
-                return;
+                ),
             }
+        }
+        let Some((session, mut rx)) = attached else {
+            return;
         };
         use crate::application::services::collab_wire::encode_binary_frame;
         let topic_wire = Topic::Collab(file_id).to_wire_key();
@@ -1730,7 +1793,15 @@ fn spawn_collab_forwarder(
                         // UTF-8-decoded from the payload; a corrupt
                         // producer defaults to a generic marker so we
                         // still ship SOME signal to the client.
-                        let reason = std::str::from_utf8(&payload).unwrap_or("evicted");
+                        let mut reason = std::str::from_utf8(&payload).unwrap_or("evicted");
+                        let conflict = reason == CONFLICT_REASON;
+                        // Only a client that may store the text is told of it.
+                        let keeps_text = conflict
+                            && writes
+                            && collab.may_keep_unsaved_text(caller_id, file_id).await;
+                        if conflict && !keeps_text {
+                            reason = "external_write";
+                        }
                         let frame = revoked_notification(&topic_wire, reason);
                         let _ = out_tx.send(SessionOut::Frame(frame)).await;
                         return;
